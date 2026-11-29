@@ -47,3 +47,19 @@ test('picks up assets, cms, searchIndex; ignores modules and other hosts', () =>
 test('sites files other than searchIndex are ignored', () => {
   assert.deepEqual(extractAssetUrls('"https://framerusercontent.com/sites/7oR8nGjfNAoaInnEApR5Ie/chunk.mjs"'), [])
 })
+
+test('root-absolute specifier resolves against the base origin', () => {
+  assert.deepEqual(extractModuleRefs('import{a}from"/abs/x.mjs";', BASE), ['https://framerusercontent.com/abs/x.mjs'])
+})
+test('asset URL fragment is stripped', () => {
+  assert.deepEqual(extractAssetUrls('"https://framerusercontent.com/images/a.jpg#frag"'), ['https://framerusercontent.com/images/a.jpg'])
+})
+test("single-quoted static from'./x.mjs'", () => {
+  assert.deepEqual(extractModuleRefs("import{a}from'./x.mjs';", BASE), ['https://framerusercontent.com/modules/abc/def/x.mjs'])
+})
+test("single-quoted bare import'./x.mjs'", () => {
+  assert.deepEqual(extractModuleRefs("import'./x.mjs';", BASE), ['https://framerusercontent.com/modules/abc/def/x.mjs'])
+})
+test("single-quoted dynamic import('./x.mjs')", () => {
+  assert.deepEqual(extractModuleRefs("import('./x.mjs')", BASE), ['https://framerusercontent.com/modules/abc/def/x.mjs'])
+})

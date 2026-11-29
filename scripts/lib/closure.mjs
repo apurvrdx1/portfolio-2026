@@ -27,6 +27,6 @@ export function extractModuleRefs(js, baseUrl) {
 const ASSET_RE = /https:\/\/framerusercontent\.com\/(?:images|assets|cms|sites)\/[^\s"'`)\\<>?#]*/g
 
 export function extractAssetUrls(text) {
-  // '&amp;' only occurs inside the query, which the regex already stops before.
+  // No '&amp;' decoding: the match stops at '?', and '&amp;' only occurs after it.
   return [...new Set(text.match(ASSET_RE) ?? [])].filter((u) => !/\/sites\/[^/]+\/(?!searchIndex)/.test(u))
 }
