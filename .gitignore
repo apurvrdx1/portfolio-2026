@@ -1,6 +1,1 @@
-node_modules/
-test-results/
-playwright-report/
-.cache/
-.superpowers/
-.DS_Store
+node_modules

@@ -1,0 +1,49 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { extractModuleRefs, extractAssetUrls } from '../scripts/lib/closure.mjs'
+
+const BASE = 'https://framerusercontent.com/modules/abc/def/page.js'
+
+test('static from"./x.mjs" resolves against base', () => {
+  assert.deepEqual(extractModuleRefs('import{a}from"./x.mjs";', BASE), ['https://framerusercontent.com/modules/abc/def/x.mjs'])
+})
+test('bare import"…" and import of parent path', () => {
+  assert.deepEqual(extractModuleRefs('import"../y.js";', BASE), ['https://framerusercontent.com/modules/abc/y.js'])
+})
+test('backtick dynamic import without ${', () => {
+  assert.deepEqual(extractModuleRefs('const m=import(`./z.mjs`)', BASE), ['https://framerusercontent.com/modules/abc/def/z.mjs'])
+})
+test('quoted dynamic import', () => {
+  assert.deepEqual(extractModuleRefs('import("https://framer.com/m/phosphor-icons/House.js@0.0.57")', BASE), ['https://framer.com/m/phosphor-icons/House.js@0.0.57'])
+})
+test('template with ${ is ignored', () => {
+  assert.deepEqual(extractModuleRefs('import(`https://framer.com/m/phosphor-icons/${n}.js@0.0.57`)', BASE), [])
+})
+test('absolute framerusercontent and framer.com/m refs', () => {
+  const js = 'import{a}from"https://framerusercontent.com/modules/q/r.js";import{b}from"https://framer.com/m/x/Y.js@1.0.0";'
+  assert.deepEqual(extractModuleRefs(js, BASE).sort(), ['https://framer.com/m/x/Y.js@1.0.0', 'https://framerusercontent.com/modules/q/r.js'])
+})
+test('dedupes and ignores other hosts', () => {
+  const js = 'import"./a.mjs";import"./a.mjs";import"https://fonts.gstatic.com/x.js"'
+  assert.deepEqual(extractModuleRefs(js, BASE), ['https://framerusercontent.com/modules/abc/def/a.mjs'])
+})
+
+test('extractAssetUrls decodes &amp; and strips query', () => {
+  const t = '<img src="https://framerusercontent.com/images/a.jpg?scale-down-to=512&amp;width=735">'
+  assert.deepEqual(extractAssetUrls(t), ['https://framerusercontent.com/images/a.jpg'])
+})
+test('srcset with two candidates yields one URL', () => {
+  const t = 'srcset="https://framerusercontent.com/images/a.jpg?w=512 512w,https://framerusercontent.com/images/a.jpg?w=1024 1024w"'
+  assert.deepEqual(extractAssetUrls(t), ['https://framerusercontent.com/images/a.jpg'])
+})
+test('picks up assets, cms, searchIndex; ignores modules and other hosts', () => {
+  const t = '`https://framerusercontent.com/assets/z.woff2` "https://framerusercontent.com/cms/k/w.framercms?range=0-9" "https://framerusercontent.com/sites/7oR8nGjfNAoaInnEApR5Ie/searchIndex-A.json" "https://framerusercontent.com/modules/m.js" "https://example.com/images/a.png"'
+  assert.deepEqual(extractAssetUrls(t).sort(), [
+    'https://framerusercontent.com/assets/z.woff2',
+    'https://framerusercontent.com/cms/k/w.framercms',
+    'https://framerusercontent.com/sites/7oR8nGjfNAoaInnEApR5Ie/searchIndex-A.json',
+  ])
+})
+test('sites files other than searchIndex are ignored', () => {
+  assert.deepEqual(extractAssetUrls('"https://framerusercontent.com/sites/7oR8nGjfNAoaInnEApR5Ie/chunk.mjs"'), [])
+})
