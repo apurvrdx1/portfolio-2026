@@ -1,82 +1,79 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { localPathFor, rewriteText, stripFramerChrome, MIRRORED_HOSTS } from '../scripts/lib/rewrite.mjs'
+import { localPathFor, rewriteHtml, rewriteJs } from '../scripts/lib/rewrite.mjs'
 
-test('mirrored hosts', () => {
-  assert.deepEqual([...MIRRORED_HOSTS].sort(), ['fonts.googleapis.com', 'fonts.gstatic.com', 'framerusercontent.com'])
+const FUC = 'https://framerusercontent.com'
+const OPTS = { importMap: { imports: { 'https://framer.com/m/x.js@1': '/_ext/framer.com/m/x@1.mjs' } }, shimSrc: '/shim.js' }
+
+test('localPathFor drops query and decodes &amp;', () => {
+  assert.equal(localPathFor(`${FUC}/images/a.jpg?scale-down-to=512&amp;width=735`), '/_ext/framerusercontent.com/images/a.jpg')
 })
 
-test('localPathFor maps framerusercontent path without query', () => {
-  assert.equal(localPathFor('https://framerusercontent.com/sites/abc/react.B4.mjs'), '/_ext/framerusercontent.com/sites/abc/react.B4.mjs')
+test('localPathFor maps any framerusercontent path', () => {
+  assert.equal(localPathFor(`${FUC}/sites/abc/react.B4.mjs`), '/_ext/framerusercontent.com/sites/abc/react.B4.mjs')
+  assert.equal(localPathFor(`${FUC}/cms/x.framercms`), '/_ext/framerusercontent.com/cms/x.framercms')
 })
 
-test('localPathFor encodes query before extension', () => {
-  assert.equal(localPathFor('https://framerusercontent.com/images/a.png?scale-down-to=512'), '/_ext/framerusercontent.com/images/a__scale-down-to=512.png')
+test('localPathFor renames phosphor icon modules to .mjs', () => {
+  assert.equal(localPathFor('https://framer.com/m/phosphor-icons/House.js@0.0.57'), '/_ext/framer.com/m/phosphor-icons/House@0.0.57.mjs')
 })
 
-test('localPathFor treats &amp; like &', () => {
-  assert.equal(
-    localPathFor('https://framerusercontent.com/images/a.jpg?scale-down-to=512&amp;width=735'),
-    localPathFor('https://framerusercontent.com/images/a.jpg?scale-down-to=512&width=735'))
+test('localPathFor returns null for everything else', () => {
+  for (const u of ['https://fonts.gstatic.com/s/inter/v1/x.woff2', 'https://framer.com/edit/init.mjs',
+    'https://linkedin.com/in/apurvray', 'https://calendar.app.google/4DX', 'not a url'])
+    assert.equal(localPathFor(u), null, u)
 })
 
-test('query strings map to distinct files', () => {
-  const a = localPathFor('https://framerusercontent.com/images/a.jpg?scale-down-to=512&width=735&height=712')
-  const b = localPathFor('https://framerusercontent.com/images/a.jpg?width=735&height=712')
-  assert.notEqual(a, b)
-  assert.match(a, /\.jpg$/); assert.match(b, /\.jpg$/)
+test('rewriteHtml srcset without space after comma collapses to one path', () => {
+  const html = `<img srcset="${FUC}/images/H.jpg?scale-down-to=512&amp;width=735 512w,${FUC}/images/H.jpg?width=735 735w">`
+  assert.match(rewriteHtml(html, OPTS), /srcset="\/_ext\/framerusercontent\.com\/images\/H\.jpg 512w,\/_ext\/framerusercontent\.com\/images\/H\.jpg 735w"/)
 })
 
-test('localPathFor maps gstatic fonts', () => {
-  assert.equal(localPathFor('https://fonts.gstatic.com/s/inter/v1/x.woff2'), '/_ext/fonts.gstatic.com/s/inter/v1/x.woff2')
+test('rewriteHtml rewrites url() in inline style but keeps gstatic', () => {
+  const out = rewriteHtml(`<style>a{background:url(${FUC}/images/b.png?w=1)}@font-face{src:url(https://fonts.gstatic.com/s/inter/x.woff2)}</style>`, OPTS)
+  assert.ok(out.includes('url(/_ext/framerusercontent.com/images/b.png)'))
+  assert.ok(out.includes('url(https://fonts.gstatic.com/s/inter/x.woff2)'))
 })
 
-test('localPathFor gives a css extension to googleapis css', () => {
-  assert.match(localPathFor('https://fonts.googleapis.com/css2?family=Inter'), /^\/_ext\/fonts\.googleapis\.com\/css2__family=Inter\.css$/)
+test('rewriteHtml makes og:image and twitter:image absolute', () => {
+  const out = rewriteHtml(`<meta property="og:image" content="${FUC}/images/o.png?x=1"><meta name="twitter:image" content="${FUC}/images/t.png">`, OPTS)
+  assert.ok(out.includes('content="https://www.apurvray.com/_ext/framerusercontent.com/images/o.png"'))
+  assert.ok(out.includes('content="https://www.apurvray.com/_ext/framerusercontent.com/images/t.png"'))
 })
 
-test('localPathFor returns null for other hosts', () => {
-  assert.equal(localPathFor('https://linkedin.com/in/apurvray'), null)
-  assert.equal(localPathFor('https://calendar.app.google/4DX'), null)
+test('rewriteHtml inserts importmap then shim right after charset, before any script', () => {
+  const out = rewriteHtml('<head><meta charset="utf-8"><script src="x.js"></script></head>', OPTS)
+  const charset = out.indexOf('<meta charset="utf-8">')
+  const map = out.indexOf('<script type="importmap">')
+  const shim = out.indexOf('<script src="/shim.js"></script>')
+  const first = out.indexOf('<script src="x.js">')
+  assert.ok(charset >= 0 && charset < map && map < shim && shim < first, JSON.stringify({ charset, map, shim, first }))
+  const tail = '<script src="/shim.js"></script>'
+  assert.equal(out.slice(charset, shim + tail.length), '<meta charset="utf-8"><script type="importmap">' + JSON.stringify(OPTS.importMap) + '</script><script src="/shim.js"></script>')
 })
 
-test('rewrites srcset with multiple candidates and no space after comma', () => {
-  const src = 'srcset="https://framerusercontent.com/images/H.jpg?scale-down-to=512&amp;width=735 512w,https://framerusercontent.com/images/H.jpg?width=735 735w"'
-  assert.equal(rewriteText(src),
-    'srcset="/_ext/framerusercontent.com/images/H__scale-down-to=512_width=735.jpg 512w,/_ext/framerusercontent.com/images/H__width=735.jpg 735w"')
+test('rewriteHtml removes analytics and editor scripts, keeps calendar link', () => {
+  const html = '<head><meta charset="utf-8"><script>try{const n=document.createElement("link");n.href="https://framer.com/edit/init.mjs"}catch(e){}</script></head><body><script async src="https://events.framer.com/script?v=2" data-fid="f5"></script><a href="https://calendar.app.google/4DX">Book</a></body>'
+  const out = rewriteHtml(html, OPTS)
+  assert.ok(!out.includes('events.framer.com'))
+  assert.ok(!out.includes('framer.com/edit'))
+  assert.ok(out.includes('<a href="https://calendar.app.google/4DX">Book</a>'))
 })
 
-test('rewrites url() inside inline style', () => {
-  assert.equal(rewriteText('<style>@font-face{src:url(https://fonts.gstatic.com/s/inter/v1/x.woff2)}</style>'),
-    '<style>@font-face{src:url(/_ext/fonts.gstatic.com/s/inter/v1/x.woff2)}</style>')
+test('rewriteHtml applies js rules inside script bodies (module URLs untouched)', () => {
+  const out = rewriteHtml(`<script type="module">import x from "${FUC}/sites/a/m.mjs";const i="${FUC}/images/p.png?w=2"</script><link rel="modulepreload" href="${FUC}/sites/a/m.mjs">`, OPTS)
+  assert.ok(out.includes(`import x from "${FUC}/sites/a/m.mjs"`))
+  assert.ok(out.includes('const i="/_ext/framerusercontent.com/images/p.png"'))
+  assert.ok(out.includes('href="/_ext/framerusercontent.com/sites/a/m.mjs"'))
 })
 
-test('rewrites JS import specifiers', () => {
-  assert.equal(rewriteText('import{a}from"https://framerusercontent.com/sites/x/react.B4.mjs";'),
-    'import{a}from"/_ext/framerusercontent.com/sites/x/react.B4.mjs";')
+test('rewriteJs rewrites images and assets in all quote styles', () => {
+  assert.equal(rewriteJs(`a("${FUC}/images/x.png?w=1");b('${FUC}/assets/y.svg');c(\`${FUC}/images/x.png?w=1\`)`),
+    'a("/_ext/framerusercontent.com/images/x.png");b(\'/_ext/framerusercontent.com/assets/y.svg\');c(`/_ext/framerusercontent.com/images/x.png`)')
 })
 
-test('rewriteText leaves other URLs alone', () => {
-  const s = '<a href="https://www.linkedin.com/in/apurvray">x</a>'
-  assert.equal(rewriteText(s), s)
-})
-
-test('stripFramerChrome removes analytics script', () => {
-  const out = stripFramerChrome('<body>\t<script async src="https://events.framer.com/script?v=2" data-fid="f5" data-no-nt></script><p>x</p>')
-  assert.ok(!out.includes('events.framer.com')); assert.ok(out.includes('<p>x</p>'))
-})
-
-test('stripFramerChrome removes editor bar init script', () => {
-  const out = stripFramerChrome('<head><script>try{if(localStorage.get("__framer_force_showing_editorbar_since")){const n=document.createElement("link");n.href="https://framer.com/edit/init.mjs";document.head.appendChild(n)}}catch(e){}</script><meta charset="utf-8"></head>')
-  assert.ok(!out.includes('framer.com/edit')); assert.ok(out.includes('<meta charset="utf-8">'))
-})
-
-test('stripFramerChrome removes badge container', () => {
-  const out = stripFramerChrome('<div id="main"></div><div id="__framer-badge-container"><a href="https://framer.com">Made in Framer</a></div><footer></footer>')
-  assert.ok(!out.includes('Made in Framer')); assert.ok(out.includes('<footer></footer>'))
-})
-
-test('stripFramerChrome keeps calendar link', () => {
-  const s = '<a href="https://calendar.app.google/4DXEBxxK4ivd2C2v9">Book</a>'
-  assert.equal(stripFramerChrome(s), s)
+test('rewriteJs leaves fonts, dynamic imports, module and base URLs byte-identical', () => {
+  const s = 'a("https://fonts.gstatic.com/s/inter/x.woff2");import(`./a.mjs`);import("https://framer.com/m/phosphor-icons/House.js@0.0.57");' +
+    `m("${FUC}/sites/a/m.mjs");base("${FUC}/sites/a/modules/");cms("${FUC}/sites/a/cms/")`
+  assert.equal(rewriteJs(s), s)
 })
