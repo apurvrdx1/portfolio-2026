@@ -6,7 +6,7 @@ const args = parseArgs(process.argv.slice(2));
 const t0 = Date.now();
 const report = await run(args);
 for (const p of report.pages) {
-  console.log(`${p.path} @${p.width}: frames=${p.frames} maxRatio=${p.maxRatio} failing=${p.failingFrames.length}`);
+  console.log(`${p.path} @${p.width}: frames=${p.frames} maxRatio=${p.maxRatio} failing=${p.failingFrames.length} noiseFrames=${p.noiseFrames.length}`);
 }
 for (const [k, h] of Object.entries(report.hydration)) {
   if (h.failures.length) console.log(`HYDRATION FAIL ${k}: ${JSON.stringify(h.failures)}`);

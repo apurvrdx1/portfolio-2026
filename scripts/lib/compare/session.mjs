@@ -1,4 +1,5 @@
 import { prngInitScript } from './prng.mjs';
+import { ioSyncInitScript } from './iosync.mjs';
 
 export const FORBIDDEN_HOSTS = ['framer.com', 'framerusercontent.com', 'events.framer.com', 'framer.website', 'framerstatic.com'];
 export const START = new Date('2026-01-01T00:00:00Z');
@@ -14,6 +15,7 @@ export async function openSide(browser, { width, height, video, injectCss, video
     ...(video ? { recordVideo: { dir: videoDir, size: { width, height } } } : {}),
   });
   await context.addInitScript(prngInitScript(1));
+  await context.addInitScript(ioSyncInitScript());
   if (injectCss) {
     await context.route('**/*', async (route) => {
       if (route.request().resourceType() !== 'document') return route.continue();
@@ -43,7 +45,14 @@ export async function openSide(browser, { width, height, video, injectCss, video
 // Real-time async work (fetches, image decodes) must settle BEFORE we step the fake clock, or
 // it lands at a different fake-clock instant on each side.
 export async function settle(page) {
-  await page.waitForLoadState('networkidle');
+  // IO entries are held back by iosync.mjs, and lazy content needs them to start loading, so
+  // keep delivering them (with a frame forced so entries exist) until the network goes idle.
+  for (let i = 0; i < 15; i++) {
+    await page.screenshot({ clip: { x: 0, y: 0, width: 1, height: 1 }, type: 'jpeg', quality: 1 });
+    await page.evaluate(() => window.__flushIO());
+    const idle = await page.waitForLoadState('networkidle', { timeout: 2000 }).then(() => true, () => false);
+    if (idle) break;
+  }
   await page.evaluate(() => Promise.all([
     document.fonts.ready,
     ...[...document.images].filter((i) => i.complete && i.currentSrc).map((i) => i.decode().catch(() => null)),

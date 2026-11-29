@@ -11,7 +11,7 @@ export function parseArgs(argv) {
   const o = {
     a: 'https://www.apurvray.com', b: undefined, pages: ALL_PAGES.slice(),
     widths: [1440, 810, 390], out: 'compare-out', maxRatio: 0.001,
-    video: false, injectCssB: false, allowForbiddenB: false,
+    video: false, injectCssB: false, allowForbiddenB: false, baseline: true,
   };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
@@ -25,6 +25,8 @@ export function parseArgs(argv) {
     else if (k === '--video') o.video = true;
     else if (k === '--inject-css-b') o.injectCssB = true;
     else if (k === '--allow-forbidden-b') o.allowForbiddenB = true;
+    else if (k === '--baseline') o.baseline = true;
+    else if (k === '--no-baseline') o.baseline = false;
     else throw new Error(`unknown argument ${k}`);
   }
   if (!o.b) throw new Error('--b <baseUrlB> is required');

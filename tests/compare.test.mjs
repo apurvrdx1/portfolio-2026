@@ -41,22 +41,6 @@ test('diffRatio treats a size mismatch as fully different', () => {
   assert.equal(diffRatio(png(10, 10), png(10, 12)), 1);
 });
 
-test('buildReport flags frames over threshold only', () => {
-  const rep = buildReport(
-    [{ path: '/', width: 1440, ratios: [0, 0.0005, 0.002, 0.01] }], 0.001);
-  const p = rep.pages[0];
-  assert.equal(p.frames, 4);
-  assert.equal(p.maxRatio, 0.01);
-  assert.deepEqual(p.failingFrames, [2, 3]);
-  assert.equal(rep.failed, true);
-});
-
-test('buildReport passes when all at or below threshold', () => {
-  const rep = buildReport([{ path: '/', width: 390, ratios: [0, 0.001] }], 0.001);
-  assert.equal(rep.failed, false);
-  assert.deepEqual(rep.pages[0].failingFrames, []);
-});
-
 test('compareHydration flags icon count, pageerror, canvas, forbidden hosts', () => {
   const ok = { icons: 5, pageErrors: 0, canvases: 1, forbidden: [] };
   assert.deepEqual(compareHydration(ok, { ...ok }), []);
@@ -131,4 +115,154 @@ test('init script reseeds on popstate so back-navigation remounts draw the same 
     handlers.popstate();
     assert.deepEqual([Math.random(), Math.random()], first);
   } finally { Math.random = real; }
+});
+
+// ---- noise-aware decision ----
+import { decideFrame, dilateMask, maskFromRects } from '../scripts/lib/compare/decide.mjs';
+import { diffFrame } from '../scripts/lib/compare/diff.mjs';
+
+const W = 200, H = 100;
+const rect = (x, y, w, h) => ({ x, y, w, h });
+const mk = (...rs) => maskFromRects(W, H, rs);
+const dec = (ab, aa, maxRatio = 0.001) => decideFrame({
+  maskAB: ab, maskAA: aa,
+  ratioAB: ab ? ab.count / (W * H) : 0, ratioAA: aa ? aa.count / (W * H) : 0, maxRatio,
+});
+
+test('decideFrame: noise-only diff passes and is flagged noise', () => {
+  const noise = mk(rect(50, 40, 20, 10));
+  const r = dec(mk(rect(52, 41, 10, 5)), noise);
+  assert.equal(r.fail, false);
+  assert.equal(r.noise, true);
+});
+
+test('decideFrame: mirror-only diff (A vs A-prime identical) fails', () => {
+  const r = dec(mk(rect(50, 40, 20, 10)), mk());
+  assert.equal(r.fail, true);
+  assert.equal(r.noise, false);
+});
+
+test('decideFrame: noise plus an extra diff outside the noise region fails', () => {
+  const noise = mk(rect(50, 40, 20, 10));
+  const r = dec(mk(rect(50, 40, 20, 10), rect(150, 80, 20, 10)), noise);
+  assert.equal(r.fail, true);
+});
+
+test('decideFrame: same region but more than 2x the noise ratio fails', () => {
+  const noise = mk(rect(50, 40, 10, 10));
+  // inside the 4px dilation of the noise box, but 5x the area of the noise
+  const ab = mk(rect(46, 36, 18, 18));
+  assert.ok(ab.count > 2 * noise.count);
+  assert.equal(dec(ab, noise).fail, true);
+});
+
+test('decideFrame: a diff just beyond the 4px dilation counts as outside noise', () => {
+  const noise = mk(rect(50, 40, 10, 10));
+  assert.equal(dec(mk(rect(50, 40, 10, 10), rect(65, 40, 3, 3)), noise).fail, true);
+  assert.equal(dec(mk(rect(50, 40, 10, 10), rect(63, 40, 1, 1)), noise, 0).fail, false);
+});
+
+test('decideFrame: ratio at or under maxRatio passes with no noise', () => {
+  assert.equal(dec(mk(rect(0, 0, 4, 5)), mk(), 0.001).fail, false); // 20/20000 = 0.001
+  assert.equal(dec(mk(rect(0, 0, 4, 6)), mk(), 0.001).fail, true);
+});
+
+test('decideFrame: identical frames are not noise and do not fail', () => {
+  const r = dec(mk(), mk());
+  assert.deepEqual(r, { fail: false, noise: false });
+});
+
+test('decideFrame without a baseline falls back to the plain threshold', () => {
+  const r = decideFrame({ maskAB: mk(rect(0, 0, 10, 10)), ratioAB: 100 / (W * H), maskAA: null, ratioAA: null, maxRatio: 0.001 });
+  assert.equal(r.fail, true);
+  assert.equal(r.noise, false);
+});
+
+test('dilateMask grows by exactly the radius (Chebyshev)', () => {
+  const d = dilateMask(mk(rect(100, 50, 1, 1)), 4);
+  const at = (x, y) => d.data[y * W + x];
+  assert.equal(at(104, 54), 1);
+  assert.equal(at(96, 46), 1);
+  assert.equal(at(105, 50), 0);
+  assert.equal(at(100, 45), 0);
+});
+
+test('diffFrame returns a mask whose count matches the ratio', () => {
+  const f = diffFrame(png(10, 10), png(10, 10, [[3, 3], [4, 4]]));
+  assert.equal(f.mask.count, 2);
+  assert.equal(f.ratio, 2 / 100);
+  assert.equal(f.mask.data[3 * 10 + 3], 1);
+  assert.equal(f.mask.data[0], 0);
+  assert.ok(f.diffPng.length > 0);
+});
+
+test('diffFrame treats size mismatch as a full mask', () => {
+  const f = diffFrame(png(10, 10), png(10, 12));
+  assert.equal(f.ratio, 1);
+  assert.equal(f.mask.count, 100);
+});
+
+test('buildReport records ratios, noise frames and both ratios for failing frames', () => {
+  const rep = buildReport([{ path: '/', width: 390, frames: [
+    { ratioAB: 0, ratioAA: 0, fail: false, noise: false },
+    { ratioAB: 0.01, ratioAA: 0.01, fail: false, noise: true },
+    { ratioAB: 0.02, ratioAA: 0, fail: true, noise: false },
+  ] }]);
+  const p = rep.pages[0];
+  assert.equal(p.frames, 3);
+  assert.equal(p.maxRatio, 0.02);
+  assert.deepEqual(p.failingFrames, [2]);
+  assert.deepEqual(p.noiseFrames, [1]);
+  assert.deepEqual(p.failingDetail, [{ frame: 2, ratioAB: 0.02, ratioAA: 0 }]);
+  assert.equal(rep.failed, true);
+});
+
+test('parseArgs: baseline defaults on and --no-baseline turns it off', () => {
+  assert.equal(parseArgs(['--b', 'x']).baseline, true);
+  assert.equal(parseArgs(['--b', 'x', '--no-baseline']).baseline, false);
+  assert.equal(parseArgs(['--b', 'x', '--baseline']).baseline, true);
+});
+
+// ---- IntersectionObserver delivery is made deterministic ----
+import { ioSyncInitScript } from '../scripts/lib/compare/iosync.mjs';
+
+function ioHarness() {
+  class RealIO {
+    constructor(cb) { this.cb = cb; this.pending = []; RealIO.last = this; }
+    observe() {} unobserve() {} disconnect() {}
+    takeRecords() { const r = this.pending; this.pending = []; return r; }
+    fire(entries) { this.cb(entries, this); } // what the browser does on its own, mid-step
+  }
+  const w = { IntersectionObserver: RealIO };
+  new Function('window', ioSyncInitScript())(w);
+  return { w, RealIO };
+}
+
+test('IO wrapper does not deliver entries until __flushIO is called', () => {
+  const { w, RealIO } = ioHarness();
+  const seen = [];
+  new w.IntersectionObserver((e) => seen.push(...e));
+  RealIO.last.fire(['mid-step']);          // browser delivers on its own schedule
+  RealIO.last.pending.push('pending');     // recorded but not yet delivered
+  assert.deepEqual(seen, []);
+  w.__flushIO();
+  assert.deepEqual(seen, ['mid-step', 'pending']);
+  w.__flushIO();
+  assert.deepEqual(seen, ['mid-step', 'pending']);
+});
+
+test('IO wrapper passes the observer as callback this/arg and supports takeRecords and disconnect', () => {
+  const { w, RealIO } = ioHarness();
+  let arg;
+  const obs = new w.IntersectionObserver((e, o) => { arg = o; });
+  RealIO.last.fire(['x']);
+  assert.deepEqual(obs.takeRecords(), ['x']);
+  RealIO.last.fire(['y']);
+  w.__flushIO();
+  assert.equal(arg, obs);
+  obs.disconnect();
+  RealIO.last.fire(['z']);
+  arg = null;
+  w.__flushIO();
+  assert.equal(arg, null);
 });

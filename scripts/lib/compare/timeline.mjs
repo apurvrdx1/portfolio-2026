@@ -18,10 +18,10 @@ export async function runTimeline({ both, settle, flush, shot, step, width, heig
   const total = await both((p) => p.evaluate(() => document.documentElement.scrollHeight));
   const scrollH = Math.min(total[0], total[1]);
   for (let y = height; y < scrollH + height; y += height) {
-    await act((p) => p.evaluate((yy) => window.scrollTo(0, yy), Math.min(y, scrollH - height)));
+    await act((p) => p.evaluate((yy) => window.scrollTo({ top: yy, behavior: 'instant' }), Math.min(y, scrollH - height)));
     await stepFor(1500, 250);
   }
-  await act((p) => p.evaluate(() => window.scrollTo(0, 0)));
+  await act((p) => p.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' })));
   await stepFor(500, 500);
   // 4. hover
   const boxes = await both((p) => p.evaluate(({ w, h }) =>

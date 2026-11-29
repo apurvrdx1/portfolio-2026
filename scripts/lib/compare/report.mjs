@@ -1,9 +1,16 @@
-export function buildReport(results, maxRatio) {
-  const pages = results.map(({ path, width, ratios }) => ({
-    path, width, frames: ratios.length,
-    maxRatio: ratios.reduce((m, r) => Math.max(m, r), 0),
-    failingFrames: ratios.flatMap((r, i) => (r > maxRatio ? [i] : [])),
-  }));
+// results: [{ path, width, frames: [{ ratioAB, ratioAA|null, fail, noise }] }]
+export function buildReport(results) {
+  const pages = results.map(({ path, width, frames }) => {
+    const idx = (pred) => frames.flatMap((f, i) => (pred(f) ? [i] : []));
+    return {
+      path, width, frames: frames.length,
+      maxRatio: frames.reduce((m, f) => Math.max(m, f.ratioAB), 0),
+      failingFrames: idx((f) => f.fail),
+      failingDetail: frames.flatMap((f, i) => (f.fail ? [{ frame: i, ratioAB: f.ratioAB, ratioAA: f.ratioAA }] : [])),
+      noiseFrames: idx((f) => f.noise),
+      maxNoiseRatio: frames.reduce((m, f) => Math.max(m, f.ratioAA ?? 0), 0),
+    };
+  });
   return { pages, failed: pages.some((p) => p.failingFrames.length > 0) };
 }
 
