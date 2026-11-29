@@ -1,0 +1,73 @@
+import { prngInitScript } from './prng.mjs';
+
+export const FORBIDDEN_HOSTS = ['framer.com', 'framerusercontent.com', 'events.framer.com', 'framer.website', 'framerstatic.com'];
+export const START = new Date('2026-01-01T00:00:00Z');
+const isForbidden = (u) => {
+  try { const h = new URL(u).hostname; return FORBIDDEN_HOSTS.some((f) => h === f || h.endsWith('.' + f)); }
+  catch { return false; }
+};
+
+// One browser side (A or B): context + page with frozen clock and seeded PRNG.
+export async function openSide(browser, { width, height, video, injectCss, videoDir }) {
+  const context = await browser.newContext({
+    viewport: { width, height }, deviceScaleFactor: 1,
+    ...(video ? { recordVideo: { dir: videoDir, size: { width, height } } } : {}),
+  });
+  await context.addInitScript(prngInitScript(1));
+  if (injectCss) {
+    await context.route('**/*', async (route) => {
+      if (route.request().resourceType() !== 'document') return route.continue();
+      const res = await route.fetch();
+      const type = res.headers()['content-type'] || '';
+      if (!type.includes('html')) return route.fulfill({ response: res });
+      const body = (await res.text()).replace(/<head[^>]*>/i, (m) => `${m}<style>svg{display:none !important}</style>`);
+      return route.fulfill({ response: res, body });
+    });
+  }
+  const page = await context.newPage();
+  const side = { context, page, pageErrors: 0, forbidden: [] };
+  page.on('pageerror', () => { side.pageErrors++; });
+  page.on('request', (r) => { if (isForbidden(r.url())) side.forbidden.push(r.url()); });
+  // Frozen clock: installed before navigation and paused, so only our runFor() moves time.
+  await page.clock.install({ time: START });
+  // Framer calls setInterval(fn, undefined). Browsers clamp that to >= 1ms; Playwright's fake clock
+  // treats it as 0ms, so runFor() never advances past it and hangs. Must run AFTER clock.install.
+  await page.addInitScript(() => {
+    const si = window.setInterval;
+    window.setInterval = function (fn, d, ...r) { return si.call(this, fn, Math.max(1, Number(d) || 0), ...r); };
+  });
+  await page.clock.pauseAt(new Date(START.getTime() + 1000));
+  return side;
+}
+
+// Real-time async work (fetches, image decodes) must settle BEFORE we step the fake clock, or
+// it lands at a different fake-clock instant on each side.
+export async function settle(page) {
+  await page.waitForLoadState('networkidle');
+  await page.evaluate(() => Promise.all([
+    document.fonts.ready,
+    ...[...document.images].filter((i) => i.complete && i.currentSrc).map((i) => i.decode().catch(() => null)),
+  ]).then(() => true));
+}
+
+export async function load(side, url) {
+  await side.page.goto(url, { waitUntil: 'load' });
+  await settle(side.page);
+}
+
+export async function hydration(side) {
+  const m = await side.page.evaluate(() => {
+    const visible = (e) => e.getClientRects().length > 0 && getComputedStyle(e).display !== 'none';
+    const scoped = [...document.querySelectorAll('[data-framer-component-type*="Icon" i] svg')].filter(visible).length;
+    const all = [...document.querySelectorAll('svg')].filter(visible).length;
+    const canvases = [...document.querySelectorAll('canvas')].filter((c) => {
+      try {
+        const blank = document.createElement('canvas');
+        blank.width = c.width; blank.height = c.height;
+        return c.toDataURL().length !== blank.toDataURL().length;
+      } catch { return true; }
+    }).length;
+    return { icons: scoped || all, canvases };
+  });
+  return { ...m, pageErrors: side.pageErrors, forbidden: side.forbidden.slice() };
+}
