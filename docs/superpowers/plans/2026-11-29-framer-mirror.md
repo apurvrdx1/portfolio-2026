@@ -1,90 +1,208 @@
-# Framer Mirror Implementation Plan
+# Framer Mirror Implementation Plan (v2 — after Fable plan review)
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Produce `site/` — a self-contained static mirror of apurvray.com that renders identically to the live Framer site and makes zero requests to Framer hosts — and publish it via GitHub Pages.
+**Goal:** Produce `site/` — a self-contained static mirror of https://www.apurvray.com that renders and animates identically to the live Framer site, makes zero requests to Framer hosts, and is served by GitHub Pages at `www.apurvray.com`.
 
-**Architecture:** A Node script drives Playwright through each live page at several widths, scrolling and hovering to trigger lazy loads, and records every response from mirrored hosts. A static pass then parses saved HTML/JS/CSS for further URLs (dynamic imports, srcset, `url()`) until closure. A pure rewrite module maps remote URLs to local paths and strips Framer analytics/editor/badge. Playwright tests compare local vs live screenshots and assert no off-site Framer requests.
+**Architecture:** Framer's published HTML + JS modules are downloaded verbatim. HTML is rewritten (image/asset URLs → local, analytics/editor removed, an import map + fetch shim injected at the top of `<head>`). JS modules are left byte-identical except for image/asset URLs; module and icon imports are redirected by the import map, and CMS `?range=` fetches are served by a fetch shim that slices locally mirrored `.framercms` files. Verification is a clock-controlled, frame-stepped screenshot comparison of live vs mirror at three widths, plus side-by-side videos for human review.
 
-**Tech Stack:** Node 20+ (ESM), Playwright (`@playwright/test`), `pixelmatch` + `pngjs` for diffs, `serve` (or `npx http-server`) for local hosting, GitHub Actions Pages deploy.
+**Tech Stack:** Node 24 (ESM, `node --test`), Playwright (`@playwright/test`, Chromium), `pixelmatch` + `pngjs`, ffmpeg (installed at `/opt/homebrew/bin/ffmpeg`), GitHub Actions Pages deploy.
 
-**Spec:** `docs/superpowers/specs/2026-11-29-framer-mirror-design.md`
+**Spec:** `docs/superpowers/specs/2026-11-29-framer-mirror-design.md` (non-goal "no CMS" means no CMS *editing UI*; the published site does read Framer CMS data, which must be mirrored).
 
 ## Global Constraints
 
-- Pages: `/`, `/portfolio/my-telus-redesign`, `/portfolio/service-lane-platform-design-system`, `/portfolio/starbucks-careers-redesign`, `/portfolio/zipline`, `/404`.
-- Live origin: `https://www.apurvray.com`.
-- Mirrored hosts: `framerusercontent.com`, `fonts.gstatic.com`, `fonts.googleapis.com`. Stored under `site/_ext/<host>/<path>`.
-- Removed: `events.framer.com` script, `framer.com/edit/init.mjs` link/script, `#__framer-badge-container` / "Made in Framer" badge.
-- Verification widths: 1440, 810, 390. Visual diff threshold: ≤ 0.1% differing pixels per page/width (animations disabled via `prefers-reduced-motion` + full scroll settle).
-- Output layout: `site/index.html`, `site/portfolio/<slug>/index.html`, `site/404.html`, `site/CNAME` = `apurvray.com`, `site/.nojekyll`.
-- Commit messages: conventional commits.
+- Live origin: `https://www.apurvray.com` (canonical is `www`; apex 308s to www).
+- Site id: `7oR8nGjfNAoaInnEApR5Ie`; CMS collection id: `DTAlOStud`.
+- Pages and output files:
+  - `/` → `site/index.html`
+  - `/portfolio/my-telus-redesign` → `site/portfolio/my-telus-redesign.html`
+  - `/portfolio/service-lane-platform-design-system` → `site/portfolio/service-lane-platform-design-system.html`
+  - `/portfolio/starbucks-careers-redesign` → `site/portfolio/starbucks-careers-redesign.html`
+  - `/portfolio/zipline` → `site/portfolio/zipline.html`
+  - `/404` → `site/404.html`
+  - also `site/robots.txt`, `site/sitemap.xml` copied from live.
+  - **Never** `portfolio/<slug>/index.html`: case-study HTML uses `../#projects` and `./zipline#header`, which break under trailing-slash URLs.
+- Local asset root: `site/_ext/<host>/<path>`.
+- Hosts that must receive zero requests from the mirror: `framer.com`, `framerusercontent.com`, `events.framer.com`, `framer.website`, `framerstatic.com`.
+- Google Fonts (`fonts.gstatic.com`) stays remote. Ruling: Google Fonts is free and independent of Framer; JS classifies fonts by the `https://fonts.gstatic.com/s/` prefix, so rewriting it changes behaviour.
+- Images: one local file per image, at the original URL's path **with the query dropped**. Download the unqueried URL (full size). Framer's runtime rebuilds srcset variants with `new URL(src)`; root-relative srcs make it fall back to `src`, which is now full resolution.
+- `og:image` / `twitter:image` meta values are rewritten to absolute `https://www.apurvray.com/_ext/...`.
+- Comparison widths: desktop 1440×900, tablet 810×1080, phone 390×844. Device scale factor 1, plus one desktop run at DPR 2.
+- Commits: conventional commits, ending with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+- Every new or changed test must be mutation-proven (`mutate` skill).
 
 ## Review Focus
 
-- Dynamic `import()` of modules only reached on interaction (e.g. hover/variant switch, case-study navigation) → must still be mirrored; covered by the static closure pass + Task 3 network test clicking every internal link.
-- `srcset` image variants (`?scale-down-to=512` etc.) requested only at a different DPR → crawl at DPR 1 and 2; rewrite must preserve query-distinguished files as distinct local files (Task 2 test `query strings map to distinct files`).
-- Client-side navigation between pages (Framer router fetches the next page's module) → Task 3 clicks home → each case study → back and asserts no Framer-host requests.
-- Root-relative vs `./` hrefs on nested pages (`/portfolio/x/` loading `./portfolio/y`) → Task 3 asserts every internal link resolves to 200 on the local server.
-- Fonts referenced inside CSS `@font-face` in inline `<style>` → rewrite must cover inline CSS (Task 2 test `rewrites url() inside inline style`).
+- Icons load via computed `import(\`https://framer.com/m/phosphor-icons/${name}.js@0.0.57\`)` and fail silently → the mirror renders without icons. Pinned by the Task 3 hydration check (icon `svg` count equal to live) and the Task 5 zero-Framer-requests check.
+- CMS fetches use `?range=a-b` and throw on length mismatch → case studies break on client-side navigation. Pinned by the Task 2 shim tests and the Task 3 flow "home → click each case study".
+- `.js@0.0.57` filenames get a non-JS MIME type on Pages → the import map must target local `.mjs` names (Task 1 test).
+- A mirror whose JS never hydrates still matches screenshots → Task 3 asserts hydration positively and fails on any `pageerror`.
+- Pages adds trailing slashes to directory URLs → `.html` output files (Global Constraints), and a final check against the real Pages deployment in Task 6.
+
+## Task DAG
+
+- T1, T2, T3, T4: independent (disjoint files), run in parallel.
+- T5 ← T1, T2.
+- T6 ← T3, T4, T5.
 
 ---
 
-### Task 1: Rewrite module
+### Task 1: Rewrite v2 (HTML rewrite, JS rewrite, import map)
 
 **Files:**
-- Create: `package.json`, `.gitignore` (`node_modules`, `test-results`, `.cache`)
-- Create: `scripts/lib/rewrite.mjs`
-- Test: `tests/rewrite.test.mjs` (run with `node --test`)
+- Modify: `scripts/lib/rewrite.mjs`, `tests/rewrite.test.mjs`
+- Create: `scripts/lib/importmap.mjs`, `tests/importmap.test.mjs`, `site-src/stubs/edit-init.mjs` (contains only `export {}`)
+
+**Interfaces (Produces):**
+- `localPathFor(url: string): string | null` — `https://framerusercontent.com/images/a.jpg?scale-down-to=512&amp;width=735` → `/_ext/framerusercontent.com/images/a.jpg`; any `framerusercontent.com` path; `https://framer.com/m/phosphor-icons/House.js@0.0.57` → `/_ext/framer.com/m/phosphor-icons/House@0.0.57.mjs`; everything else (incl. `fonts.gstatic.com`, `framer.com/edit/...`) → `null`.
+- `rewriteHtml(html: string, opts: { importMap: object, shimSrc: string }): string`:
+  - every `framerusercontent.com` URL in attributes, srcset and inline `<style>`/`url()` → `localPathFor` (`&amp;` handled);
+  - `<meta property="og:image">` / `<meta name="twitter:image">` → `https://www.apurvray.com` + local path;
+  - removes the `events.framer.com` script tag and the editor-bar `<script>` mentioning `framer.com/edit/init.mjs`;
+  - inserts `<script type="importmap">…</script><script src="${shimSrc}"></script>` immediately after `<meta charset="utf-8">`, before any other script.
+  - Inline JSON/JS inside the HTML follows the `rewriteJs` rule, not the attribute rule.
+- `rewriteJs(js: string): string` — rewrites only `https://framerusercontent.com/images/…` and `https://framerusercontent.com/assets/…` URLs (any quote: `"`, `'`, backtick). Leaves module URLs, `framer.com/m/…`, `fonts.gstatic.com`, and `/modules/`→`/cms/` base URLs untouched.
+- `buildImportMap(moduleUrls: string[]): { imports: Record<string,string> }` (importmap.mjs):
+  - prefix entries `"https://framerusercontent.com/": "/_ext/framerusercontent.com/"`;
+  - one exact entry per `framer.com/m/…` URL → its `localPathFor`;
+  - `"https://framer.com/edit/init.mjs": "/_ext/stubs/edit-init.mjs"`.
+- Drop `stripFramerChrome` badge handling (no badge exists) and `fonts.googleapis.com` (never used).
+
+- [ ] **Step 1: Update/write failing tests:**
+  - every `localPathFor` mapping above;
+  - `rewriteHtml` srcset with `512w,https://…` (no space after the comma) collapses both candidates to the same local path;
+  - og:image becomes absolute;
+  - the import map + shim are inserted before the first `<script` in the input and after the charset meta;
+  - analytics/editor scripts are gone and the calendar link is intact;
+  - `rewriteJs` leaves `"https://fonts.gstatic.com/s/inter/x.woff2"` and `import(\`./a.mjs\`)` byte-identical and rewrites `` `https://framerusercontent.com/images/x.png?w=1` `` inside backticks;
+  - `buildImportMap` emits a `.mjs` target for `House.js@0.0.57`, plus the edit stub.
+- [ ] **Step 2: `npm test` → FAIL for the new cases.**
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: `npm test` → all PASS. Mutation-prove (`mutate` skill): drop the query strip, drop the head-insertion ordering, widen `rewriteJs` to all hosts, drop the `.mjs` rename — each must go RED.**
+- [ ] **Step 5: Commit** `feat: rewrite v2 with import map and js-safe rewriting`
+
+### Task 2: CMS range + asset fetch shim
+
+**Files:**
+- Create: `site-src/shims/fetch-shim.js` (classic script, no imports, ES2020, IIFE), `tests/fetch-shim.test.mjs`
+
+**Interfaces (Produces):**
+- The script, when loaded, wraps `globalThis.fetch`. For a request URL on `https://framerusercontent.com/`:
+  - path `/cms/<x>.framercms` with a `range=a-b` query: fetch `/_ext/framerusercontent.com/cms/<x>.framercms` once (cache the `ArrayBuffer` per path; concurrent callers share one in-flight promise) and resolve a `Response` with bytes `[a, b+1)`, status 200, header `content-length` = `b-a+1`;
+  - any other path: fetch `/_ext/framerusercontent.com/<path>` with the query dropped, preserving the init options;
+  - every other URL: delegate to the original fetch untouched.
+- For testability the file also assigns `globalThis.__mirrorFetchShim = { resolve(url): { localPath, range: [a,b] | null } | null }` when it installs.
+
+- [ ] **Step 1: Failing tests** (load the file with `vm.runInContext`, with a fake `fetch` serving a 36232-byte buffer whose byte i = i % 251):
+  - `?range=0-120` returns 121 bytes equal to buffer[0..120];
+  - `?range=596-834` returns 239 bytes starting at buffer[596];
+  - two concurrent range calls trigger exactly one underlying fetch;
+  - `searchIndex-x.json?foo=1` maps to the local path without the query;
+  - `https://www.linkedin.com/x` and `https://fonts.gstatic.com/s/a.woff2` pass straight through to the original fetch;
+  - a range past the end of the file rejects with an Error (do not silently truncate).
+- [ ] **Step 2: Run → FAIL.** **Step 3: Implement.** **Step 4: Run → PASS; mutation-prove (off-by-one in the slice end, cache removed, pass-through inverted).**
+- [ ] **Step 5: Commit** `feat: fetch shim serving framer cms ranges locally`
+
+### Task 3: Frame-stepped comparison harness
+
+**Files:**
+- Modify: `package.json` (devDependencies `@playwright/test`, `pixelmatch`, `pngjs`; script `"compare": "node scripts/compare.mjs"`)
+- Create: `scripts/compare.mjs`, `scripts/lib/compare/*.mjs` (each < 300 lines), `tests/compare.test.mjs`
+
+**Interfaces (Produces):** `node scripts/compare.mjs --a <baseUrlA> --b <baseUrlB> [--pages /,/portfolio/zipline] [--widths 1440,810,390] [--out compare-out] [--video]`. Defaults are all 6 page paths × 3 widths; A=live, B is required.
+
+For each page × width, open A and B in separate contexts:
+- `page.clock.install({ time: new Date('2026-01-01T00:00:00Z') })` before navigation;
+- an init script seeds `Math.random` with a fixed PRNG (mulberry32, seed 1);
+- viewport per Global Constraints.
+
+Timeline, identical on both sides:
+1. Wait for load and `document.fonts.ready`.
+2. Step the clock in 50 ms increments for 3000 ms (entrance animations), screenshotting the viewport every 100 ms.
+3. Scroll by one viewport height at a time to the bottom; after each scroll, step 1500 ms in 50 ms increments, screenshotting every 250 ms.
+4. Hover each element matching `a, button, [data-framer-name*="Card" i]` in the viewport, one at a time, step 400 ms, screenshot.
+5. Desktop only: click the first case-study link, step 2000 ms, screenshot; go back.
+
+Per frame pair, pixelmatch (threshold 0.1) gives a diff ratio. Write:
+- `compare-out/<page>/<width>/frame-XXX-{a,b,diff}.png` only for frames with ratio > 0;
+- `compare-out/report.json`: `{ pages: [{ path, width, frames, maxRatio, failingFrames: [...] }], hydration: {...} }`.
+
+Hydration checks per side, compared A vs B:
+- count of `svg` inside elements whose `data-framer-component-type` contains "Icon" (fallback: all inline `svg`);
+- `pageerror` count (B must be 0);
+- number of `canvas` elements with non-blank pixels (read via `toDataURL` length);
+- B's requests to the forbidden hosts in Global Constraints (must be 0).
+
+Exit code 1 if any frame ratio > `--max-ratio` (default 0.001) or any hydration check differs.
+
+With `--video`: record each side (`recordVideo`, same viewport), then run `ffmpeg -i a.webm -i b.webm -filter_complex hstack` to `compare-out/<page>/<width>/side-by-side.mp4`.
+
+- [ ] **Step 1: Failing unit tests** for the pure parts:
+  - the PRNG is deterministic;
+  - the diff-ratio function returns 0 for identical PNG buffers and > 0 when one pixel differs;
+  - the report aggregation flags a frame over the threshold;
+  - the argument parser applies the defaults.
+- [ ] **Step 2: Run → FAIL. Step 3: Implement.**
+- [ ] **Step 4: Calibration** — run live-vs-live on `/` at 1440 (`--a https://www.apurvray.com --b https://www.apurvray.com --pages / --widths 1440`). Expected: maxRatio 0 or near 0, exit 0. Record the measured maxRatio. If it is non-zero, find the nondeterminism source and fix it rather than raising the threshold.
+- [ ] **Step 5: Mutation-prove the harness end to end:** with B = live plus a Playwright route that injects `<style>svg{display:none}</style>` into HTML responses (exposed as hidden flag `--inject-css-b`), the run must exit 1 and flag the hydration icon count. Also mutation-prove the unit tests.
+- [ ] **Step 6: Commit** `feat: frame-stepped live vs mirror comparison harness`
+
+### Task 4: GitHub Pages workflow + README
+
+**Files:**
+- Create: `.github/workflows/pages.yml`, `README.md`
+
+- [ ] **Step 1:** Write the workflow: on push to `main` + `workflow_dispatch`; `actions/checkout@v4` → `actions/configure-pages@v5` → `actions/upload-pages-artifact@v3` (`path: site`) → `actions/deploy-pages@v4`; permissions `pages: write`, `id-token: write`.
+- [ ] **Step 2:** Validate with `npx --yes @action-validator/cli .github/workflows/pages.yml` or `actionlint` if installed. Expected: no errors.
+- [ ] **Step 3:** Write the README:
+  - what this is;
+  - re-mirror command;
+  - compare command;
+  - how to hand-edit text (search the HTML **and** the page's `.mjs` module, since both hold copy);
+  - custom domain via `gh api -X PUT repos/<owner>/portfolio-2026/pages -f cname=www.apurvray.com` (not a CNAME file);
+  - DNS:
+    - staging `mirror` CNAME → `<owner>.github.io`;
+    - production `www` CNAME → `<owner>.github.io`;
+    - apex A records `185.199.108.153`, `185.199.109.153`, `185.199.110.153`, `185.199.111.153`;
+    - enforce HTTPS;
+  - cancel Framer only after production verification.
+- [ ] **Step 4: Commit** `ci: github pages workflow and readme`
+
+### Task 5: Downloader + assembly
+
+**Files:**
+- Create: `scripts/mirror.mjs`, `scripts/lib/closure.mjs`, `tests/closure.test.mjs`
 
 **Interfaces:**
-- Produces:
-  - `MIRRORED_HOSTS: string[]`
-  - `localPathFor(url: string): string | null` — `https://framerusercontent.com/images/a.png?scale-down-to=512` → `/_ext/framerusercontent.com/images/a__scale-down-to=512.png`; returns `null` for non-mirrored hosts.
-  - `rewriteText(text: string): string` — replaces every mirrored-host absolute URL (in HTML attrs, srcset, JS string literals, CSS `url()`) with `localPathFor`.
-  - `stripFramerChrome(html: string): string` — removes the analytics script, editor init link/script, badge container.
+- Consumes: `localPathFor`, `rewriteHtml`, `rewriteJs`, `buildImportMap` (Task 1); `site-src/shims/fetch-shim.js` (Task 2), copied to `site/_ext/shims/fetch-shim.js`; `site-src/stubs/edit-init.mjs`, copied to `site/_ext/stubs/edit-init.mjs`.
+- Produces: `extractModuleRefs(js: string, baseUrl: string): string[]`. It resolves:
+  - static `from"…"` and `import"…"`;
+  - dynamic `import("…")` and ``import(`…`)`` without `${`;
+  - relative specifiers against `baseUrl`;
+  - absolute `https://framerusercontent.com/…` and `https://framer.com/m/…` URLs.
+- Produces: `extractAssetUrls(text: string): string[]` — `&amp;`-decoded, query-stripped image/asset/cms/searchIndex URLs on `framerusercontent.com`.
+- `node scripts/mirror.mjs` prints `pages=6 modules=N icons=N images=N cms=N missing=0` and exits non-zero on any failed download.
 
-- [ ] **Step 1: Write failing tests** — `localPathFor` cases above plus `fonts.gstatic.com/s/inter/v1/x.woff2` → `/_ext/fonts.gstatic.com/s/inter/v1/x.woff2`, `https://linkedin.com/x` → `null`; `query strings map to distinct files` (two scale-down variants → two paths); `rewrites url() inside inline style`; `rewrites srcset with multiple candidates`; `rewrites JS import specifiers`; `stripFramerChrome` removes `events.framer.com/script`, `framer.com/edit/init.mjs`, `__framer-badge-container` and leaves `calendar.app.google` link intact.
-- [ ] **Step 2: Run `node --test tests/` — expect FAIL (module missing).**
-- [ ] **Step 3: Implement `scripts/lib/rewrite.mjs`.** Regex over `https://(<hosts>)/[^\s"'`)\\,]+`; srcset handled naturally because candidates are comma+space separated (exclude `,` only when followed by whitespace — test pins it).
-- [ ] **Step 4: Run tests — expect PASS. Mutation-prove (invoke `mutate` skill) at least the strip and srcset tests.**
-- [ ] **Step 5: Commit** `feat: url rewrite and framer chrome stripping`
+- [ ] **Step 1: Failing tests** for both extractors:
+  - backtick dynamic import;
+  - `from"./x.mjs"`;
+  - template with `${` ignored;
+  - `&amp;` decoded;
+  - srcset with two candidates yields one URL.
+- [ ] **Step 2: Run → FAIL. Step 3: Implement the downloader:**
+  1. Raw-fetch each page's HTML.
+  2. Seed the module set from HTML script/modulepreload URLs and iterate `extractModuleRefs` to closure.
+  3. Collect runtime-only URLs by driving live pages in Playwright at 1440/810/390: load, scroll to the bottom, click home → each case study. Record every `framer.com/m/*`, `framerusercontent.com/{modules,cms,sites,images,assets}` response URL, then add those modules and their closure.
+  4. For `.framercms`, download the **unranged** URL.
+  5. Write JS through `rewriteJs` and HTML through `rewriteHtml` with `buildImportMap(all framer.com/m URLs)`.
+  6. Copy the shim and stub, plus `robots.txt` and `sitemap.xml`.
+- [ ] **Step 4: `npm test` PASS; `node scripts/mirror.mjs` → `missing=0`; serve `site/` with `npx --yes http-server site -p 4173 -s` (no clean-URL rewriting, to behave like Pages, with `.html` extension fallback via `-e html`) and confirm `/portfolio/zipline` returns 200.**
+- [ ] **Step 5: Commit** `feat: downloader and site assembly` (including `site/`).
 
-### Task 2: Crawler
+### Task 6: Verify, stage, ship
 
-**Files:**
-- Create: `scripts/mirror.mjs`, `scripts/lib/closure.mjs`
-- Test: `tests/closure.test.mjs`
-
-**Interfaces:**
-- Consumes: `localPathFor`, `rewriteText`, `stripFramerChrome`, `MIRRORED_HOSTS`.
-- Produces:
-  - `extractUrls(text: string): string[]` (closure.mjs) — all mirrored-host absolute URLs plus relative `./x.mjs` imports resolved against a base.
-  - `node scripts/mirror.mjs` → writes `site/` per Global Constraints; prints counts `pages=6 assets=N missing=0`; exits non-zero if any asset fetch fails.
-
-- [ ] **Step 1: Failing tests for `extractUrls`** — finds `import("./foo.B1.mjs")` relative to a framerusercontent base; finds URLs in srcset and `url()`; dedupes.
-- [ ] **Step 2: Run — FAIL.**
-- [ ] **Step 3: Implement.** For each page × width (1440/810/390) × DPR (1,2): Playwright `goto`, scroll to bottom in steps, hover each `a`/button, record responses from mirrored hosts. Save page HTML from raw `fetch` (not the hydrated DOM). Then loop: `extractUrls` over every saved text asset, fetch unseen ones, until no new URLs. Write each text asset through `rewriteText`; HTML additionally through `stripFramerChrome`. Write `CNAME`, `.nojekyll`; `/404` saved as `site/404.html`.
-- [ ] **Step 4: Tests PASS; run `node scripts/mirror.mjs` → `missing=0`.**
-- [ ] **Step 5: Commit** `feat: playwright crawler with static closure` (commit `site/` too).
-
-### Task 3: Verification suite
-
-**Files:**
-- Create: `playwright.config.mjs` (webServer: `npx serve site -l 4173`), `tests/e2e/offline.spec.mjs`, `tests/e2e/visual.spec.mjs`, `tests/e2e/links.spec.mjs`
-
-- [ ] **Step 1: `offline.spec`** — per page, block nothing, collect requests; assert none to `framer.com`, `framerusercontent.com`, `events.framer.com`, `fonts.googleapis.com`, `fonts.gstatic.com`; also assert zero console errors and zero 404 responses. Navigate home → each case-study link via click → back.
-- [ ] **Step 2: `visual.spec`** — per page × width: screenshot live and local full-page with `reducedMotion: 'reduce'`, after scrolling to bottom and back; `pixelmatch` ratio ≤ 0.001. Save diffs to `test-results/diff/`.
-- [ ] **Step 3: `links.spec`** — every internal `href` on every local page returns 200 from the local server; `#hero` and `#projects` anchors exist.
-- [ ] **Step 4: Run `npx playwright test`.** Any failure → fix in Task 1/2 code, re-run mirror, re-test. Mutation-prove `offline.spec` by restoring one framerusercontent URL in `site/index.html` (expect RED).
-- [ ] **Step 5: Commit** `test: offline, visual and link verification`
-
-### Task 4: GitHub Pages deploy
-
-**Files:**
-- Create: `.github/workflows/pages.yml` (upload `site/` via `actions/upload-pages-artifact`, deploy with `actions/deploy-pages`), `README.md` (how to re-mirror, how to edit, DNS steps)
-
-- [x] **Step 1: Confirmed with user**: repo name `portfolio-2026`, public.
-- [ ] **Step 2: `gh repo create portfolio-2026 --public --source . --push`; enable Pages (source: GitHub Actions) via `gh api`.**
-- [ ] **Step 3: `gh run watch` the deploy; verify `https://<user>.github.io/portfolio-2026/`** — note: project-page subpath breaks root-relative `/_ext/` paths, so verify with the custom domain set, or temporarily via `CNAME` + DNS. Document in README: DNS A records `185.199.108-111.153`, `www` CNAME → `<user>.github.io`, then enforce HTTPS.
-- [ ] **Step 4: Commit** `ci: github pages deployment`. Do not cancel Framer until the user confirms the custom domain serves the mirror.
+- [ ] **Step 1:** Run `node scripts/compare.mjs --a https://www.apurvray.com --b http://localhost:4173 --video`. Expected: exit 0. Fix the cause of every failing frame or hydration mismatch in Task 1/2/5 code (with a failing test first), re-mirror, re-run.
+- [ ] **Step 2:** Create the repo with `gh repo create portfolio-2026 --public --source . --push` (confirmed by the user, public). Enable Pages with build type `workflow`, set the custom domain `mirror.apurvray.com` via API, and give the user the DNS record. Wait for the deploy with `gh run watch`.
+- [ ] **Step 3:** Once DNS resolves, run `compare.mjs --b https://mirror.apurvray.com --video`. Expected: exit 0. Give the user the side-by-side videos.
+- [ ] **Step 4:** Production cutover is the user's call: switch the custom domain to `www.apurvray.com`, update DNS, re-run compare against production, then cancel Framer.
