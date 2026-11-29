@@ -23,8 +23,6 @@ const HTML_MODULE_RE = /https:\/\/framerusercontent\.com\/(?:modules|sites)\/[^\
 const isModule = (u) => /^https:\/\/framer\.com\/m\//.test(u) || /^https:\/\/framerusercontent\.com\/(?:modules|sites)\/.*\.m?js$/.test(u)
 const stripQuery = (u) => u.split(/[?#]/)[0]
 
-// Framer calls createEditorBar() on every load; site-src/stubs/edit-init.mjs (bare `export {}`) makes that throw.
-const EDIT_STUB = 'export const createEditorBar = () => () => null\nexport {}\n'
 const missing = []
 async function get(url, { text = false, allowError = false } = {}) {
   for (let i = 0; i < 3; i++) {
@@ -117,7 +115,7 @@ async function main() {
   await mkdir(join(SITE, '_ext/shims'), { recursive: true })
   await mkdir(join(SITE, '_ext/stubs'), { recursive: true })
   await copyFile(join(ROOT, 'site-src/shims/fetch-shim.js'), join(SITE, '_ext/shims/fetch-shim.js'))
-  await writeFile(join(SITE, '_ext/stubs/edit-init.mjs'), EDIT_STUB)
+  await copyFile(join(ROOT, 'site-src/stubs/edit-init.mjs'), join(SITE, '_ext/stubs/edit-init.mjs'))
   for (const f of ['robots.txt', 'sitemap.xml']) {
     const d = await get(`${ORIGIN}/${f}`)
     if (d) await write(f, d)
