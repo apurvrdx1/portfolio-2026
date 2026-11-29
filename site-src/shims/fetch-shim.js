@@ -32,7 +32,7 @@
         if (!res.ok) throw new Error('fetch-shim: ' + path + ' responded ' + res.status);
         return res.arrayBuffer();
       });
-      p.catch(function () { cache.delete(path); });
+      p.catch(function () { if (cache.get(path) === p) cache.delete(path); });
       cache.set(path, p);
     }
     return p;
@@ -41,7 +41,12 @@
   g.fetch = function (input, init) {
     var r = resolve(urlOf(input));
     if (!r) return origFetch.apply(this, arguments);
-    if (!r.range) return origFetch(r.localPath, init);
+    if (!r.range) {
+      if (init === undefined && input && typeof input === 'object' && typeof input.url === 'string') {
+        init = { method: input.method, headers: input.headers, signal: input.signal };
+      }
+      return origFetch(r.localPath, init);
+    }
     var a = r.range[0], b = r.range[1];
     return load(r.localPath).then(function (buf) {
       if (a > b || b >= buf.byteLength) {

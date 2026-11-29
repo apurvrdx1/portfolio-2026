@@ -10,18 +10,22 @@ const LOCAL_CMS = '/_ext/framerusercontent.com/cms/abc/DTAlOStud-indexes-default
 const BUF = new Uint8Array(36232);
 for (let i = 0; i < BUF.length; i++) BUF[i] = i % 251;
 
-function load() {
+function load(opts = {}) {
   const calls = [];
   const fakeFetch = async (input, init) => {
     const url = typeof input === 'string' ? input : String(input.url ?? input);
     calls.push({ url, init });
     if (url === LOCAL_CMS) {
+      if (opts.status) return new Response('not found', { status: opts.status });
+      if (opts.failFirst && calls.filter((c) => c.url === LOCAL_CMS).length === 1) {
+        throw new TypeError('network down');
+      }
       await new Promise((r) => setTimeout(r, 5));
       return new Response(BUF.slice(), { status: 200 });
     }
     return new Response('x', { status: 200 });
   };
-  const ctx = vm.createContext({ fetch: fakeFetch, Response, URL, setTimeout });
+  const ctx = vm.createContext({ fetch: fakeFetch, Response, Request, URL, setTimeout });
   ctx.globalThis = ctx;
   vm.runInContext(SRC, ctx);
   return { ctx, calls };
@@ -97,4 +101,41 @@ test('resolve() exposes mapping, and loading twice does not throw or rewrap', as
   assert.deepEqual({ ...r, range: [...r.range] }, { localPath: LOCAL_CMS, range: [596, 834] });
   assert.equal(ctx.__mirrorFetchShim.resolve('https://www.linkedin.com/x'), null);
   assert.equal(calls.length, 0);
+});
+
+test('inverted range (10-5) rejects', async () => {
+  const { ctx } = load();
+  await assert.rejects(() => ctx.fetch(`${CMS}?range=10-5`), (e) => /range/.test(e.message));
+});
+
+test('a 404 on the local cms file rejects instead of slicing the error body', async () => {
+  const { ctx } = load({ status: 404 });
+  await assert.rejects(() => ctx.fetch(`${CMS}?range=0-3`), (e) => /404/.test(e.message));
+});
+
+test('a failed load does not poison the cache: retry re-fetches and succeeds', async () => {
+  const { ctx, calls } = load({ failFirst: true });
+  await assert.rejects(() => ctx.fetch(`${CMS}?range=0-3`));
+  const res = await ctx.fetch(`${CMS}?range=0-3`);
+  assert.deepEqual([...(await bytes(res))], [...BUF.subarray(0, 4)]);
+  assert.equal(calls.filter((c) => c.url === LOCAL_CMS).length, 2);
+});
+
+test('origin match is exact: lookalike hosts and http pass through untouched', async () => {
+  const { ctx, calls } = load();
+  const urls = [
+    'https://evilframerusercontent.com/x',
+    'https://framerusercontent.com.evil.com/x',
+    'http://framerusercontent.com/x',
+  ];
+  for (const u of urls) await ctx.fetch(u);
+  assert.deepEqual(calls.map((c) => c.url), urls);
+});
+
+test('Request input without init keeps method on the redirected asset fetch', async () => {
+  const { ctx, calls } = load();
+  await ctx.fetch(new Request('https://framerusercontent.com/sites/s/a.json?x=1', { method: 'HEAD' }));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, '/_ext/framerusercontent.com/sites/s/a.json');
+  assert.equal(calls[0].init.method, 'HEAD');
 });
