@@ -1,0 +1,10 @@
+{
+  "name": "portfolio-2026",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "mirror": "node scripts/mirror.mjs",
+    "e2e": "playwright test"
+  }
+}
