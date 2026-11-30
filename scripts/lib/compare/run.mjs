@@ -3,8 +3,7 @@ import { mkdirSync, writeFileSync, readdirSync, renameSync, rmSync } from 'node:
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { diffFrame } from './diff.mjs';
-import { decideFrame } from './decide.mjs';
-import { buildReport, compareHydration } from './report.mjs';
+import { finalize } from './verdict.mjs';
 import { openSide, load, settle, hydration } from './session.mjs';
 import { runTimeline } from './timeline.mjs';
 
@@ -47,8 +46,12 @@ async function comparePage(browser, args, path, width) {
     const [a, b, a2] = await both((p) => p.screenshot({ animations: 'allow', caret: 'hide' }));
     const ab = diffFrame(a, b);
     const aa = a2 ? diffFrame(a, a2) : null;
-    const d = decideFrame({ maskAB: ab.mask, ratioAB: ab.ratio, maskAA: aa?.mask ?? null, ratioAA: aa?.ratio ?? null, maxRatio: args.maxRatio });
-    const i = frames.push({ ratioAB: ab.ratio, ratioAA: aa ? aa.ratio : null, ...d }) - 1;
+    // Masks are only needed when the frame is over the threshold; dropping them keeps memory flat.
+    const keep = ab.ratio > args.maxRatio;
+    const i = frames.push({
+      ratioAB: ab.ratio, ratioAA: aa ? aa.ratio : null,
+      maskAB: keep ? ab.mask : null, maskAA: keep && aa ? aa.mask : null,
+    }) - 1;
     const n = String(i).padStart(3, '0');
     if (ab.ratio > 0) {
       writeFileSync(join(dir, `frame-${n}-a.png`), a);
@@ -64,12 +67,11 @@ async function comparePage(browser, args, path, width) {
   // Let hydration/lazy imports finish in real time (clock is paused) before the first step.
   await new Promise((r) => setTimeout(r, PRE_STEP_MS));
   await flush();
-  const hydrationA = await hydration(A), hydrationB = await hydration(B);
   await runTimeline({ both, settle, flush, shot, step, width, height, desktop: width >= 1000 });
-  const hydrationEnd = [await hydration(A), await hydration(B)];
+  const hyd = { a: await hydration(A), b: await hydration(B), a2: A2 ? await hydration(A2) : null };
   await Promise.all(sides.map((s) => s.context.close()));
   if (args.video) makeVideo(dir);
-  return { path, width, frames, hydration: { start: [hydrationA, hydrationB], end: hydrationEnd } };
+  return { path, width, frames, hyd };
 }
 
 function makeVideo(dir) {
@@ -93,17 +95,9 @@ export async function run(args) {
       results.push(await comparePage(browser, args, path, width));
     }
   } finally { await browser.close(); }
-  const report = buildReport(results);
-  const hyd = {};
-  for (const r of results) {
-    const key = `${r.path}@${r.width}`;
-    const [a, b] = r.hydration.end;
-    const failures = compareHydration(a, b, { allowForbidden: args.allowForbiddenB });
-    hyd[key] = { a, b, failures };
-    if (failures.length) report.failed = true;
-  }
-  report.hydration = hyd;
+  const pairs = results.map((r) => ({ key: `${r.path}@${r.width}`, ...r.hyd }));
+  const verdict = finalize(results, pairs, args);
   mkdirSync(args.out, { recursive: true });
-  writeFileSync(join(args.out, 'report.json'), JSON.stringify(report, null, 2));
-  return report;
+  writeFileSync(join(args.out, 'report.json'), JSON.stringify(verdict.report, null, 2));
+  return verdict;
 }

@@ -36,11 +36,18 @@ const contained = (inner, outer) => {
 // A frame fails when ratio(A,B) exceeds maxRatio AND the difference is not explainable by the
 // A vs A' noise: either it is more than 2x the noise ratio, or it spills outside the noise
 // region (dilated by `radius` px). Without a baseline (maskAA null) only maxRatio applies.
+export const MAX_BASELINE_RATIO = 0.05;
+
 export function decideFrame({ maskAB, ratioAB, maskAA, ratioAA, maxRatio, radius = 4 }) {
-  const noise = !!maskAA && ratioAA > 0;
+  const hasBaseline = ratioAA !== null && ratioAA !== undefined;
+  const noise = hasBaseline && ratioAA > 0;
+  // A' that differs from A by more than 5% is not "noise" (e.g. a blank A'): it must not be able to
+  // excuse anything, so the frame fails outright.
+  if (hasBaseline && ratioAA > MAX_BASELINE_RATIO) return { fail: true, noise, reason: 'baseline unstable' };
   if (ratioAB <= maxRatio) return { fail: false, noise };
-  if (!maskAA) return { fail: true, noise: false };
+  if (!hasBaseline) return { fail: true, noise: false };
   const overNoise = ratioAB > 2 * ratioAA;
-  const outsideNoise = !contained(maskAB, dilateMask(maskAA, radius));
+  // A missing mask cannot excuse anything: treat it as "outside the noise region".
+  const outsideNoise = !maskAA || !maskAB || !contained(maskAB, dilateMask(maskAA, radius));
   return { fail: overNoise || outsideNoise, noise };
 }

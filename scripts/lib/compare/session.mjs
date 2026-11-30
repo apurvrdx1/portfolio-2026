@@ -1,12 +1,8 @@
 import { prngInitScript } from './prng.mjs';
 import { ioSyncInitScript } from './iosync.mjs';
+import { isForbidden, pickIconCount, canvasHasContent } from './pagechecks.mjs';
 
-export const FORBIDDEN_HOSTS = ['framer.com', 'framerusercontent.com', 'events.framer.com', 'framer.website', 'framerstatic.com'];
 export const START = new Date('2026-01-01T00:00:00Z');
-const isForbidden = (u) => {
-  try { const h = new URL(u).hostname; return FORBIDDEN_HOSTS.some((f) => h === f || h.endsWith('.' + f)); }
-  catch { return false; }
-};
 
 // One browser side (A or B): context + page with frozen clock and seeded PRNG.
 export async function openSide(browser, { width, height, video, injectCss, videoDir }) {
@@ -65,18 +61,24 @@ export async function load(side, url) {
 }
 
 export async function hydration(side) {
-  const m = await side.page.evaluate(() => {
+  // The page only gathers raw numbers; the decisions live in pagechecks.mjs (unit-tested).
+  const raw = await side.page.evaluate(() => {
     const visible = (e) => e.getClientRects().length > 0 && getComputedStyle(e).display !== 'none';
     const scoped = [...document.querySelectorAll('[data-framer-component-type*="Icon" i] svg')].filter(visible).length;
     const all = [...document.querySelectorAll('svg')].filter(visible).length;
-    const canvases = [...document.querySelectorAll('canvas')].filter((c) => {
+    const canvases = [...document.querySelectorAll('canvas')].map((c) => {
       try {
         const blank = document.createElement('canvas');
         blank.width = c.width; blank.height = c.height;
-        return c.toDataURL().length !== blank.toDataURL().length;
-      } catch { return true; }
-    }).length;
-    return { icons: scoped || all, canvases };
+        return { len: c.toDataURL().length, blankLen: blank.toDataURL().length, tainted: false };
+      } catch { return { len: 0, blankLen: 0, tainted: true }; }
+    });
+    return { scoped, all, canvases };
   });
-  return { ...m, pageErrors: side.pageErrors, forbidden: side.forbidden.slice() };
+  return {
+    icons: pickIconCount(raw),
+    canvases: raw.canvases.filter(canvasHasContent).length,
+    pageErrors: side.pageErrors,
+    forbidden: side.forbidden.slice(),
+  };
 }
