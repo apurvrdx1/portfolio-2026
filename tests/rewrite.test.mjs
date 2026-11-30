@@ -145,3 +145,53 @@ test('variantFile throws on a query that would not survive as a filename', () =>
     assert.throws(() => variantFile('a.png', q), /unsafe/, q)
   assert.equal(variantFile('a.png', 'w=1&h=2'), 'a~w-1_h-2.png')
 })
+
+// --- trailing-slash redirect (404.html only) and charset assertion ---
+import vm from 'node:vm'
+const SLASH_OPTS = { ...OPTS, redirectTrailingSlash: true }
+const HEAD = '<head><meta charset="utf-8"><script src="x.js"></script></head>'
+
+function runRedirect(html, pathname, search = '', hash = '') {
+  const m = /<script data-trailing-slash>([\s\S]*?)<\/script>/.exec(html)
+  assert.ok(m, 'redirect script present')
+  const calls = []
+  vm.runInNewContext(m[1], { location: { pathname, search, hash, replace: (u) => calls.push(u) } })
+  return calls
+}
+
+test('redirectTrailingSlash injects the script right after charset, before importmap and any other script', () => {
+  const out = rewriteHtml(HEAD, SLASH_OPTS)
+  const i = out.indexOf('<script data-trailing-slash>')
+  assert.ok(i > out.indexOf('<meta charset="utf-8">'))
+  assert.ok(i < out.indexOf('<script type="importmap">'))
+  assert.ok(i < out.indexOf('<script src="x.js">'))
+})
+
+test('trailing-slash script replaces to the slashless path, keeping search and hash', () => {
+  const out = rewriteHtml(HEAD, SLASH_OPTS)
+  assert.deepEqual(runRedirect(out, '/portfolio/zipline/', '?a=1', '#header'), ['/portfolio/zipline?a=1#header'])
+  assert.deepEqual(runRedirect(out, '/a/b//'), ['/a/b'])
+})
+
+test('trailing-slash script leaves "/" and slashless paths alone', () => {
+  const out = rewriteHtml(HEAD, SLASH_OPTS)
+  assert.deepEqual(runRedirect(out, '/'), [])
+  assert.deepEqual(runRedirect(out, '/portfolio/zipline'), [])
+  assert.deepEqual(runRedirect(out, '/nope.html'), [])
+})
+
+test('trailing-slash script is absent unless requested', () => {
+  assert.ok(!rewriteHtml(HEAD, OPTS).includes('data-trailing-slash'))
+})
+
+test('rewriteHtml with strict throws unless the charset meta appears exactly once', () => {
+  assert.throws(() => rewriteHtml('<head><script></script></head>', { ...OPTS, strict: true }), /charset.*0/)
+  assert.throws(() => rewriteHtml('<meta charset="utf-8"><meta charset="utf-8">', { ...OPTS, strict: true }), /charset.*2/)
+  const out = rewriteHtml(HEAD, { ...OPTS, strict: true })
+  assert.equal(out.split('type="importmap"').length - 1, 1)
+})
+
+test('rewriteHtml with strict throws when the input already carries an importmap (mirror of a mirror)', () => {
+  const html = '<meta charset="utf-8"><script type="importmap">{"imports":{}}</script>'
+  assert.throws(() => rewriteHtml(html, { ...OPTS, strict: true }), /importmap/)
+})

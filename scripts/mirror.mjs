@@ -8,9 +8,14 @@ import { buildImportMap } from './lib/importmap.mjs'
 import { extractModuleRefs, extractAssetUrls } from './lib/closure.mjs'
 import { collectImageUrls } from './lib/collect.mjs'
 import { captureRuntimeUrls } from './lib/capture.mjs'
+import { requiredIconUrls, assertIconsMapped } from './lib/icons.mjs'
+import { makeGet } from './lib/fetcher.mjs'
+import { assertSourceIsNotMirror, assertNonEmpty, swapIntoPlace } from './lib/guards.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const SITE = join(ROOT, 'site')
+// Built here, then swapped into SITE only on success, so a failed run never damages the current site/.
+const OUT = join(ROOT, `site.tmp-${process.pid}`)
 const ORIGIN = 'https://www.apurvray.com'
 const PAGES = [
   ['/', 'index.html'],
@@ -25,34 +30,25 @@ const isModule = (u) => /^https:\/\/framer\.com\/m\//.test(u) || /^https:\/\/fra
 const stripQuery = (u) => u.split(/[?#]/)[0]
 
 const missing = []
-async function get(url, { text = false, allowError = false } = {}) {
-  for (let i = 0; i < 3; i++) {
-    try {
-      const res = await fetch(url, { headers: { 'user-agent': 'Mozilla/5.0 mirror' } })
-      if (!res.ok && !allowError) throw new Error(`HTTP ${res.status}`)
-      return text ? await res.text() : Buffer.from(await res.arrayBuffer())
-    } catch (e) {
-      if (i === 2) { missing.push(`${url} (${e.message})`); return null }
-    }
-  }
-}
+const get = makeGet({ missing })
 async function pool(items, n, fn) {
   const q = [...items]
   await Promise.all(Array.from({ length: n }, async () => { for (let x; (x = q.shift()) !== undefined;) await fn(x) }))
 }
 async function write(rel, data) {
-  const f = join(SITE, rel)
+  const f = join(OUT, rel)
   await mkdir(dirname(f), { recursive: true })
   await writeFile(f, data)
 }
 
 async function main() {
-  await rm(SITE, { recursive: true, force: true })
+  await rm(OUT, { recursive: true, force: true })
   const htmls = new Map()
   await Promise.all(PAGES.map(async ([path]) => {
     const h = await get(ORIGIN + path, { text: true, allowError: path === '/404' })
     if (h) htmls.set(path, h)
   }))
+  assertSourceIsNotMirror(htmls)
 
   const runtime = await captureRuntimeUrls(chromium, ORIGIN, PAGES.map(([p]) => p).filter((p) => p !== '/404'))
   const seeds = new Set()
@@ -69,25 +65,30 @@ async function main() {
     else if (/framerusercontent\.com\/(assets|cms|sites)\//.test(s)) assets.add(s)
   }
 
-  // Module closure.
+  // Module closure. Icons that modules select by literal name are added to it, since a crawl only sees the ones it rendered.
   const modules = new Map() // url -> source
-  let queue = [...seeds]
-  while (queue.length) {
-    const batch = queue.filter((u) => !modules.has(u))
-    queue = []
-    await pool(batch, 8, async (u) => {
-      if (modules.has(u)) return
-      const src = await get(u, { text: true })
-      modules.set(u, src ?? '')
-      if (!src) return
-      for (const r of extractModuleRefs(src, u)) if (!modules.has(r)) queue.push(r)
-      scan(src)
-    })
+  const closure = async (seedUrls) => {
+    let queue = [...seedUrls]
+    while (queue.length) {
+      const batch = queue.filter((u) => !modules.has(u))
+      queue = []
+      await pool(batch, 8, async (u) => {
+        if (modules.has(u)) return
+        const src = await get(u, { text: true })
+        modules.set(u, src ?? '')
+        if (!src) return
+        for (const r of extractModuleRefs(src, u)) if (!modules.has(r)) queue.push(r)
+        scan(src)
+      })
+    }
   }
+  await closure(seeds)
+  await closure(requiredIconUrls([...modules.values()]).urls)
 
   const mUrls = [...modules.keys()]
   const icons = mUrls.filter((u) => u.startsWith('https://framer.com/m/'))
   const importMap = buildImportMap(icons)
+  assertIconsMapped([...modules.values()], importMap) // fails the build on an icon with no map entry
   for (const [u, src] of modules) {
     const p = localPathFor(u)
     if (p && src) await write(p.slice(1), rewriteJs(src))
@@ -119,20 +120,29 @@ async function main() {
 
   for (const [path, out] of PAGES) {
     const h = htmls.get(path)
-    if (h) await write(out, rewriteHtml(h, { importMap, shimSrc: '/_ext/shims/fetch-shim.js' }))
+    if (h) await write(out, rewriteHtml(h, { importMap, shimSrc: '/_ext/shims/fetch-shim.js', strict: true, redirectTrailingSlash: path === '/404' }))
   }
-  await mkdir(join(SITE, '_ext/shims'), { recursive: true })
-  await mkdir(join(SITE, '_ext/stubs'), { recursive: true })
-  await copyFile(join(ROOT, 'site-src/shims/fetch-shim.js'), join(SITE, '_ext/shims/fetch-shim.js'))
-  await copyFile(join(ROOT, 'site-src/stubs/edit-init.mjs'), join(SITE, '_ext/stubs/edit-init.mjs'))
+  await mkdir(join(OUT, '_ext/shims'), { recursive: true })
+  await mkdir(join(OUT, '_ext/stubs'), { recursive: true })
+  await copyFile(join(ROOT, 'site-src/shims/fetch-shim.js'), join(OUT, '_ext/shims/fetch-shim.js'))
+  await copyFile(join(ROOT, 'site-src/stubs/edit-init.mjs'), join(OUT, '_ext/stubs/edit-init.mjs'))
   for (const f of ['robots.txt', 'sitemap.xml']) {
     const d = await get(`${ORIGIN}/${f}`)
     if (d) await write(f, d)
   }
 
+  await write('.nojekyll', '') // guard: Pages' Actions deploy skips Jekyll, but _ext starts with an underscore
+
   const count = (re) => uniq.filter((u) => re.test(u)).length
   const nMod = mUrls.length - icons.length
-  console.log(`pages=${htmls.size} modules=${nMod} icons=${icons.length} images=${count(/\/images\//)} cms=${count(/\/cms\//)} missing=${missing.length}`)
-  if (missing.length) { console.error(missing.join('\n')); process.exit(1) }
+  const counts = { pages: htmls.size, modules: nMod, images: count(/\/images\//), cms: count(/\/cms\//) }
+  console.log(`pages=${counts.pages} modules=${nMod} icons=${icons.length} images=${counts.images} cms=${counts.cms} missing=${missing.length}`)
+  if (missing.length) throw new Error(`downloads failed:\n${missing.join('\n')}`)
+  assertNonEmpty(counts)
+  await swapIntoPlace(OUT, SITE)
 }
-main().catch((e) => { console.error(e); process.exit(1) })
+main().catch(async (e) => {
+  console.error(e.message ?? e)
+  await rm(OUT, { recursive: true, force: true })
+  process.exit(1)
+})
