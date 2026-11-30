@@ -574,11 +574,11 @@ test('parseArgs: --max-noise-frames is a fraction in [0,1]', () => {
 const hh = (o = {}) => ({ ...okH, scrollHeight: 5000, failedResources: [], ...o });
 const hp = (o = {}) => [{ key: '/@1440', a: hh(), b: hh(), a2: hh(), ...o }];
 
-test('finalize: B shorter than A (truncated mirror) fails with reason baseline unstable', () => {
+test('finalize: B shorter than A (truncated mirror) fails with reason page height differs', () => {
   const v = finalize([page()], hp({ b: hh({ scrollHeight: 4000 }) }), args0);
   assert.equal(v.failed, true);
   const f = v.report.hydration['/@1440'].failures.find((x) => x.check === 'scrollHeight');
-  assert.deepEqual([f.a, f.b, f.reason], [5000, 4000, 'baseline unstable']);
+  assert.deepEqual([f.a, f.b, f.reason], [5000, 4000, 'page height differs']);
 });
 
 test('finalize: B taller than A also fails', () => {

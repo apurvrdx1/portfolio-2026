@@ -20,7 +20,7 @@ export function buildReport(results) {
 // a, b: { icons, pageErrors, canvases, forbidden: string[] }. Returns failures.
 export function compareHydration(a, b, { allowForbidden = false } = {}) {
   const f = [];
-  if (a.scrollHeight !== b.scrollHeight) f.push({ check: 'scrollHeight', a: a.scrollHeight, b: b.scrollHeight, reason: 'baseline unstable' });
+  if (a.scrollHeight !== b.scrollHeight) f.push({ check: 'scrollHeight', a: a.scrollHeight, b: b.scrollHeight, reason: 'page height differs' });
   const failedRes = (b.failedResources ?? []).filter((r) => !isBenignFailure(r));
   if (failedRes.length !== 0) f.push({ check: 'failedResources', count: failedRes.length, sample: failedRes.slice(0, 5) });
   if (a.icons !== b.icons) f.push({ check: 'icons', a: a.icons, b: b.icons });
