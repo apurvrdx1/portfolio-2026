@@ -2,11 +2,17 @@
 import { parseArgs } from './lib/compare/args.mjs';
 import { run } from './lib/compare/run.mjs';
 
-const args = parseArgs(process.argv.slice(2));
+let args, report, exitCode;
 const t0 = Date.now();
-const { report, exitCode } = await run(args);
+try {
+  args = parseArgs(process.argv.slice(2));
+  ({ report, exitCode } = await run(args));
+} catch (e) {
+  console.error(`compare: ${e.message}`);
+  process.exit(2);
+}
 for (const p of report.pages) {
-  console.log(`${p.path} @${p.width}: frames=${p.frames} maxRatio=${p.maxRatio} failing=${p.failingFrames.length} noiseFrames=${p.noiseFrames.length}`);
+  console.log(`${p.path} @${p.width}: frames=${p.frames} maxRatio=${p.maxRatio} failing=${p.failingFrames.length} noiseFrames=${p.noiseFrames.length} excused=${p.excusedFrames.length}${p.failReason ? ` FAIL(${p.failReason})` : ''}`);
 }
 for (const [k, h] of Object.entries(report.hydration)) {
   if (h.failures.length) console.log(`HYDRATION FAIL ${k}: ${JSON.stringify(h.failures)}`);

@@ -1,6 +1,8 @@
 import { chromium } from '@playwright/test';
 import { mkdirSync, writeFileSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { resolveFfmpeg } from './ffmpeg.mjs';
+import { outDirFor } from './args.mjs';
 import { execFileSync } from 'node:child_process';
 import { diffFrame } from './diff.mjs';
 import { finalize } from './verdict.mjs';
@@ -15,13 +17,13 @@ const HEIGHTS = { 1440: 900, 810: 1080, 390: 844 };
 
 async function comparePage(browser, args, path, width) {
   const height = HEIGHTS[width] ?? 900;
-  const dir = join(args.out, slug(path), String(width));
+  const dir = join(outDirFor(args), slug(path), String(width));
   mkdirSync(dir, { recursive: true });
   const vdir = (s) => join(dir, `video-${s}`);
-  const A = await openSide(browser, { width, height, video: args.video, videoDir: vdir('a') });
-  const B = await openSide(browser, { width, height, video: args.video, videoDir: vdir('b'), injectCss: args.injectCssB });
+  const A = await openSide(browser, { width, height, dpr: args.dpr, video: args.video, videoDir: vdir('a') });
+  const B = await openSide(browser, { width, height, dpr: args.dpr, video: args.video, videoDir: vdir('b'), injectCss: args.injectCssB });
   // A' = a second, identical session of A: its difference from A is the site's own noise floor.
-  const A2 = args.baseline ? await openSide(browser, { width, height }) : null;
+  const A2 = args.baseline ? await openSide(browser, { width, height, dpr: args.dpr }) : null;
   const sides = A2 ? [A, B, A2] : [A, B];
   const both = (fn) => Promise.all(sides.map((s) => fn(s.page)));
   const frames = [];
@@ -70,11 +72,11 @@ async function comparePage(browser, args, path, width) {
   await runTimeline({ both, settle, flush, shot, step, width, height, desktop: width >= 1000 });
   const hyd = { a: await hydration(A), b: await hydration(B), a2: A2 ? await hydration(A2) : null };
   await Promise.all(sides.map((s) => s.context.close()));
-  if (args.video) makeVideo(dir);
+  if (args.video) makeVideo(dir, args.ffmpeg);
   return { path, width, frames, hyd };
 }
 
-function makeVideo(dir) {
+function makeVideo(dir, ffmpeg) {
   const webm = (s) => {
     const d = join(dir, `video-${s}`);
     const f = readdirSync(d).find((x) => x.endsWith('.webm'));
@@ -84,10 +86,16 @@ function makeVideo(dir) {
     return dest;
   };
   const a = webm('a'), b = webm('b');
-  execFileSync('/opt/homebrew/bin/ffmpeg', ['-y', '-i', a, '-i', b, '-filter_complex', 'hstack', join(dir, 'side-by-side.mp4')], { stdio: 'ignore' });
+  execFileSync(ffmpeg, ['-y', '-i', a, '-i', b, '-filter_complex', 'hstack', join(dir, 'side-by-side.mp4')], { stdio: 'ignore' });
 }
 
-export async function run(args) {
+export async function run(rawArgs) {
+  // Fail fast, before capturing anything, if --video needs an ffmpeg we cannot find.
+  const args = { ...rawArgs };
+  if (args.video) {
+    args.ffmpeg = resolveFfmpeg();
+    if (!args.ffmpeg) throw new Error('--video needs ffmpeg: set FFMPEG=/path/to/ffmpeg or put ffmpeg on PATH');
+  }
   const browser = await chromium.launch();
   const results = [];
   try {
@@ -97,7 +105,7 @@ export async function run(args) {
   } finally { await browser.close(); }
   const pairs = results.map((r) => ({ key: `${r.path}@${r.width}`, ...r.hyd }));
   const verdict = finalize(results, pairs, args);
-  mkdirSync(args.out, { recursive: true });
-  writeFileSync(join(args.out, 'report.json'), JSON.stringify(verdict.report, null, 2));
+  mkdirSync(outDirFor(args), { recursive: true });
+  writeFileSync(join(outDirFor(args), 'report.json'), JSON.stringify(verdict.report, null, 2));
   return verdict;
 }

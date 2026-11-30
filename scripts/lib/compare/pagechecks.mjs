@@ -18,3 +18,16 @@ export function pickIconCount({ scoped, all }) {
 export function canvasHasContent({ len, blankLen, tainted }) {
   return tainted || len !== blankLen;
 }
+
+// Failed sub-resources on B (HTTP status >= 400, or a requestfailed event) fail the hydration check,
+// except these benign cases, which are ignored:
+//  - net::ERR_ABORTED on any request: the page or browser cancelled it itself (media range requests,
+//    in-flight images when a click/back navigation tears the page down). Real failures (refused,
+//    DNS, reset, ...) have other error texts and are NOT ignored.
+//  - an HTTP error status on the document itself: the /404 page legitimately answers 404.
+// failure: { kind: 'http'|'requestfailed', resourceType, status?, error? }
+export function isBenignFailure(f) {
+  if (f.kind === 'requestfailed') return /ERR_ABORTED/.test(f.error || '');
+  if (f.kind === 'http') return f.resourceType === 'document';
+  return false;
+}
