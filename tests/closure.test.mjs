@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { extractModuleRefs, extractAssetUrls } from '../scripts/lib/closure.mjs'
+import { extractModuleRefs, extractAssetUrls, extractImageUrls } from '../scripts/lib/closure.mjs'
 
 const BASE = 'https://framerusercontent.com/modules/abc/def/page.js'
 
@@ -62,4 +62,30 @@ test("single-quoted bare import'./x.mjs'", () => {
 })
 test("single-quoted dynamic import('./x.mjs')", () => {
   assert.deepEqual(extractModuleRefs("import('./x.mjs')", BASE), ['https://framerusercontent.com/modules/abc/def/x.mjs'])
+})
+
+const FUC = 'https://framerusercontent.com'
+test('extractImageUrls keeps each queried variant, decodes &amp;, and keeps the bare URL', () => {
+  const t = `srcset="${FUC}/images/a.jpg?scale-down-to=512&amp;width=735 512w,${FUC}/images/a.jpg?width=735 735w" x="${FUC}/images/a.jpg"`
+  assert.deepEqual(extractImageUrls(t).sort(), [
+    `${FUC}/images/a.jpg`,
+    `${FUC}/images/a.jpg?scale-down-to=512&width=735`,
+    `${FUC}/images/a.jpg?width=735`,
+  ])
+})
+test('extractImageUrls ignores non-images, other hosts and non-literal queries', () => {
+  const t = `"${FUC}/assets/z.woff2?x=1" "https://example.com/images/a.png?w=1" "${FUC}/images/b.png?w=\${n}" "${FUC}/modules/m.js"`
+  assert.deepEqual(extractImageUrls(t), [`${FUC}/images/b.png`])
+})
+test('extractImageUrls stops a query at a space (srcset in a cms blob)', () => {
+  assert.deepEqual(extractImageUrls(`${FUC}/images/c.png?lossless=1&width=9 9w,${FUC}/images/c.png?width=9 9w`).sort(),
+    [`${FUC}/images/c.png?lossless=1&width=9`, `${FUC}/images/c.png?width=9`])
+})
+
+test('extractImageUrls dedupes repeated URLs', () => {
+  const u = `${FUC}/images/d.png?w=1`
+  assert.deepEqual(extractImageUrls(`"${u}" "${u}" ${u}`), [u])
+})
+test('extractImageUrls treats a query followed by % as non-literal', () => {
+  assert.deepEqual(extractImageUrls(`${FUC}/images/a.png?w=1%20x`), [`${FUC}/images/a.png`])
 })

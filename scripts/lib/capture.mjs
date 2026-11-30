@@ -1,5 +1,6 @@
 // Drives live pages in Playwright and records every Framer-hosted request URL.
 const WIDTHS = [[1440, 900], [810, 1080], [390, 844]]
+const SCALES = [1, 2]
 const HOST_RE = /^https:\/\/(?:framer\.com\/m\/|framerusercontent\.com\/(?:modules|cms|sites|images|assets)\/)/
 
 async function scrollBottom(page) {
@@ -18,8 +19,8 @@ export async function captureRuntimeUrls(chromium, origin, paths) {
   const urls = new Set()
   const browser = await chromium.launch()
   try {
-    for (const [width, height] of WIDTHS) {
-      const ctx = await browser.newContext({ viewport: { width, height } })
+    for (const [[width, height], deviceScaleFactor] of WIDTHS.flatMap((w) => SCALES.map((d) => [w, d]))) {
+      const ctx = await browser.newContext({ viewport: { width, height }, deviceScaleFactor })
       ctx.on('request', (r) => { if (HOST_RE.test(r.url())) urls.add(r.url()) })
       const page = await ctx.newPage()
       for (const p of paths) {

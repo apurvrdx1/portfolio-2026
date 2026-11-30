@@ -3,9 +3,10 @@ import { mkdir, writeFile, copyFile, rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chromium } from '@playwright/test'
-import { localPathFor, rewriteHtml, rewriteJs } from './lib/rewrite.mjs'
+import { localPathFor, imagePathFor, rewriteCms, rewriteHtml, rewriteJs } from './lib/rewrite.mjs'
 import { buildImportMap } from './lib/importmap.mjs'
 import { extractModuleRefs, extractAssetUrls } from './lib/closure.mjs'
+import { collectImageUrls } from './lib/collect.mjs'
 import { captureRuntimeUrls } from './lib/capture.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -35,14 +36,6 @@ async function get(url, { text = false, allowError = false } = {}) {
     }
   }
 }
-// CMS files are addressed by byte offsets, so image/asset URLs must be rewritten at identical length:
-// "https://framerusercontent.com/" (30 bytes) -> "/./_ext/framerusercontent.com/" (30 bytes; browsers drop the "/./").
-const CMS_RE = /https:\/\/framerusercontent\.com\/(?=(?:images|assets)\/)/g
-function rewriteCms(buf) {
-  const out = Buffer.from(buf.toString('latin1').replace(CMS_RE, '/./_ext/framerusercontent.com/'), 'latin1')
-  if (out.length !== buf.length) throw new Error('cms rewrite changed length')
-  return out
-}
 async function pool(items, n, fn) {
   const q = [...items]
   await Promise.all(Array.from({ length: n }, async () => { for (let x; (x = q.shift()) !== undefined;) await fn(x) }))
@@ -64,14 +57,16 @@ async function main() {
   const runtime = await captureRuntimeUrls(chromium, ORIGIN, PAGES.map(([p]) => p).filter((p) => p !== '/404'))
   const seeds = new Set()
   const assets = new Set()
+  const cmsBlobs = [] // raw text of downloaded assets, scanned for image variants
+  const scan = (text) => { for (const u of extractAssetUrls(text)) assets.add(u) }
   for (const h of htmls.values()) {
     for (const u of h.match(HTML_MODULE_RE) ?? []) seeds.add(u)
-    for (const u of extractAssetUrls(h)) assets.add(u)
+    scan(h)
   }
   for (const u of runtime) {
     const s = stripQuery(u)
     if (isModule(s)) seeds.add(s)
-    else if (/framerusercontent\.com\/(images|assets|cms|sites)\//.test(s)) assets.add(s)
+    else if (/framerusercontent\.com\/(assets|cms|sites)\//.test(s)) assets.add(s)
   }
 
   // Module closure.
@@ -86,7 +81,7 @@ async function main() {
       modules.set(u, src ?? '')
       if (!src) return
       for (const r of extractModuleRefs(src, u)) if (!modules.has(r)) queue.push(r)
-      for (const a of extractAssetUrls(src)) assets.add(a)
+      scan(src)
     })
   }
 
@@ -98,15 +93,29 @@ async function main() {
     if (p && src) await write(p.slice(1), rewriteJs(src))
   }
 
-  // Assets: one file per path, unqueried. CMS files are downloaded whole.
-  const assetUrls = [...assets].map(stripQuery).filter((u) => !isModule(u))
-  const uniq = [...new Set(assetUrls)]
-  await pool(uniq, 8, async (u) => {
+  // Non-image assets: one file per path, unqueried. CMS files are downloaded whole and scanned for image variants.
+  const otherUrls = [...new Set([...assets].map(stripQuery).filter((u) => !isModule(u) && !/\/images\//.test(u)))]
+  await pool(otherUrls, 8, async (u) => {
     const data = await get(u)
     if (!data) return
+    if (/\.(?:m?js|css|framercms|json)$/.test(u)) {
+      const text = data.toString('latin1')
+      cmsBlobs.push(text)
+      scan(text)
+    }
     const p = localPathFor(u)
     await write(p.slice(1), /\.(?:m?js|css)$/.test(u) ? rewriteJs(data.toString('utf8')) : /\.framercms$/.test(u) ? rewriteCms(data) : data)
   })
+
+  // Images: one file per (path, query). A path seen only in an unrecognised form still gets its bare file.
+  const imageUrls = [...collectImageUrls({
+    html: [...htmls.values()], modules: [...modules.values()], cmsBlobs, runtimeUrls: [...runtime], assetUrls: [...assets],
+  })]
+  await pool(imageUrls, 8, async (u) => {
+    const data = await get(u)
+    if (data) await write(imagePathFor(u).slice(1), data)
+  })
+  const uniq = [...otherUrls, ...imageUrls]
 
   for (const [path, out] of PAGES) {
     const h = htmls.get(path)

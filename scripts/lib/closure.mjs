@@ -1,3 +1,4 @@
+import { imageMatches } from './rewrite.mjs'
 // Extracts module references and asset URLs from Framer JS/HTML text.
 
 const SPEC = '([^"\'`\\s${}()]+)'
@@ -29,4 +30,10 @@ const ASSET_RE = /https:\/\/framerusercontent\.com\/(?:images|assets|cms|sites)\
 export function extractAssetUrls(text) {
   // No '&amp;' decoding: the match stops at '?', and '&amp;' only occurs after it.
   return [...new Set(text.match(ASSET_RE) ?? [])].filter((u) => !/\/sites\/[^/]+\/(?!searchIndex)/.test(u))
+}
+
+// Every image URL as Framer serves it: one entry per distinct (path, query), &amp;-decoded, bare URLs included.
+export function extractImageUrls(text) {
+  const decoded = text.replace(/&amp;/g, '&')
+  return [...new Set([...imageMatches(decoded)].map(({ index, end }) => decoded.slice(index, end)))]
 }
