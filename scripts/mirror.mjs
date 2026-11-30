@@ -5,7 +5,8 @@ import { fileURLToPath } from 'node:url'
 import { chromium } from '@playwright/test'
 import { localPathFor, imagePathFor, rewriteCms, rewriteHtml, rewriteJs } from './lib/rewrite.mjs'
 import { buildImportMap } from './lib/importmap.mjs'
-import { extractModuleRefs, extractAssetUrls, extractImageUrls } from './lib/closure.mjs'
+import { extractModuleRefs, extractAssetUrls } from './lib/closure.mjs'
+import { collectImageUrls } from './lib/collect.mjs'
 import { captureRuntimeUrls } from './lib/capture.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -56,11 +57,8 @@ async function main() {
   const runtime = await captureRuntimeUrls(chromium, ORIGIN, PAGES.map(([p]) => p).filter((p) => p !== '/404'))
   const seeds = new Set()
   const assets = new Set()
-  const images = new Set() // every image URL as requested, query included: each variant is its own file
-  const scan = (text) => {
-    for (const u of extractAssetUrls(text)) assets.add(u)
-    for (const u of extractImageUrls(text)) images.add(u)
-  }
+  const cmsBlobs = [] // raw text of downloaded assets, scanned for image variants
+  const scan = (text) => { for (const u of extractAssetUrls(text)) assets.add(u) }
   for (const h of htmls.values()) {
     for (const u of h.match(HTML_MODULE_RE) ?? []) seeds.add(u)
     scan(h)
@@ -68,7 +66,6 @@ async function main() {
   for (const u of runtime) {
     const s = stripQuery(u)
     if (isModule(s)) seeds.add(s)
-    else if (/framerusercontent\.com\/images\//.test(s)) images.add(u)
     else if (/framerusercontent\.com\/(assets|cms|sites)\//.test(s)) assets.add(s)
   }
 
@@ -101,15 +98,19 @@ async function main() {
   await pool(otherUrls, 8, async (u) => {
     const data = await get(u)
     if (!data) return
-    if (/\.(?:m?js|css|framercms|json)$/.test(u)) scan(data.toString('latin1'))
+    if (/\.(?:m?js|css|framercms|json)$/.test(u)) {
+      const text = data.toString('latin1')
+      cmsBlobs.push(text)
+      scan(text)
+    }
     const p = localPathFor(u)
     await write(p.slice(1), /\.(?:m?js|css)$/.test(u) ? rewriteJs(data.toString('utf8')) : /\.framercms$/.test(u) ? rewriteCms(data) : data)
   })
 
   // Images: one file per (path, query). A path seen only in an unrecognised form still gets its bare file.
-  const covered = new Set([...images].map(stripQuery))
-  for (const u of assets) if (/\/images\//.test(u) && !covered.has(stripQuery(u))) images.add(stripQuery(u))
-  const imageUrls = [...images]
+  const imageUrls = [...collectImageUrls({
+    html: [...htmls.values()], modules: [...modules.values()], cmsBlobs, runtimeUrls: [...runtime], assetUrls: [...assets],
+  })]
   await pool(imageUrls, 8, async (u) => {
     const data = await get(u)
     if (data) await write(imagePathFor(u).slice(1), data)

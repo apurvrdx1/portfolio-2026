@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { localPathFor, imagePathFor, rewriteCms, rewriteHtml, rewriteJs } from '../scripts/lib/rewrite.mjs'
+import { localPathFor, imagePathFor, variantFile, rewriteCms, rewriteHtml, rewriteJs } from '../scripts/lib/rewrite.mjs'
 
 const FUC = 'https://framerusercontent.com'
 const OPTS = { importMap: { imports: { 'https://framer.com/m/x.js@1': '/_ext/framer.com/m/x@1.mjs' } }, shimSrc: '/shim.js' }
@@ -119,4 +119,29 @@ test('rewriteCms agrees with imagePathFor on the file it points at', () => {
   const url = `${FUC}/images/Qw3-x_Y.jpeg?scale-down-to=1024&width=2000&height=2800`
   const out = rewriteCms(cms(`"${url}"`)).toString('latin1')
   assert.equal(out, `"/.${imagePathFor(url)}"`)
+})
+
+test('rewriteCms keeps a non-literal image query as-is and keeps the length', () => {
+  const src = cms(`"${FUC}/images/H.png?scale-down-to=\${n}" ${FUC}/images/G.png?w=%20x`)
+  const out = rewriteCms(src)
+  assert.equal(out.length, src.length)
+  assert.equal(out.toString('latin1'),
+    '"/./_ext/framerusercontent.com/images/H.png?scale-down-to=${n}" /./_ext/framerusercontent.com/images/G.png?w=%20x')
+})
+
+test('rewriteCms rewrites an assets URL sitting between two image matches', () => {
+  const src = cms(`${FUC}/images/A.png?w=1 ${FUC}/assets/z.svg ${FUC}/images/B.png?w=2`)
+  assert.equal(rewriteCms(src).toString('latin1'),
+    '/./_ext/framerusercontent.com/images/A~w-1.png /./_ext/framerusercontent.com/assets/z.svg /./_ext/framerusercontent.com/images/B~w-2.png')
+})
+
+test('rewriteCms throws when the per-image filename mapper changes the length', () => {
+  const src = cms(`"${FUC}/images/H.png?w=1"`)
+  assert.throws(() => rewriteCms(src, { variant: (file, q) => variantFile(file, q) + 'x' }), /changed length/)
+})
+
+test('variantFile throws on a query that would not survive as a filename', () => {
+  for (const q of ['w=1%20x', 'a+b', 'a,b', 'a b', 'a#b'])
+    assert.throws(() => variantFile('a.png', q), /unsafe/, q)
+  assert.equal(variantFile('a.png', 'w=1&h=2'), 'a~w-1_h-2.png')
 })

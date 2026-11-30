@@ -81,3 +81,11 @@ test('extractImageUrls stops a query at a space (srcset in a cms blob)', () => {
   assert.deepEqual(extractImageUrls(`${FUC}/images/c.png?lossless=1&width=9 9w,${FUC}/images/c.png?width=9 9w`).sort(),
     [`${FUC}/images/c.png?lossless=1&width=9`, `${FUC}/images/c.png?width=9`])
 })
+
+test('extractImageUrls dedupes repeated URLs', () => {
+  const u = `${FUC}/images/d.png?w=1`
+  assert.deepEqual(extractImageUrls(`"${u}" "${u}" ${u}`), [u])
+})
+test('extractImageUrls treats a query followed by % as non-literal', () => {
+  assert.deepEqual(extractImageUrls(`${FUC}/images/a.png?w=1%20x`), [`${FUC}/images/a.png`])
+})

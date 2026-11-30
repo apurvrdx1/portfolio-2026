@@ -27,9 +27,10 @@ export function localPathFor(url) {
 // (image, query) pair is its own local file. The query moves into the filename, ahead of the extension:
 //   images/H.png?scale-down-to=512&width=9  ->  images/H~scale-down-to-512_width-9.png
 // The transform preserves byte length, which the .framercms rewrite relies on (range offsets).
-const QUERY_LITERAL = /^[A-Za-z0-9=&._%-]+$/
+const QUERY_LITERAL = /^[A-Za-z0-9=&._-]+$/
 
 export function variantFile(file, query) {
+  if (/[%+, #]/.test(query)) throw new Error(`variantFile: unsafe query ${JSON.stringify(query)} for ${file}`)
   const [, stem, ext = ''] = /^(.*?)(\.[A-Za-z0-9]+)?$/.exec(file)
   return `${stem}~${query.replace(/=/g, '-').replace(/[^A-Za-z0-9._%-]/g, '_')}${ext}`
 }
@@ -37,8 +38,7 @@ export function variantFile(file, query) {
 export function imagePathFor(url) {
   const base = localPathFor(url)
   if (!base || !base.startsWith(`${LOCAL_ROOT}/framerusercontent.com/images/`)) return base
-  let query
-  try { query = new URL(url.replace(/&amp;/g, '&')).search.slice(1) } catch { return base }
+  const query = new URL(url.replace(/&amp;/g, '&')).search.slice(1)
   if (!QUERY_LITERAL.test(query)) return base
   const cut = base.lastIndexOf('/') + 1
   return base.slice(0, cut) + variantFile(base.slice(cut), query)
@@ -51,14 +51,14 @@ const mapUrls = (text, re, prefix = '', pathFor = localPathFor) => text.replace(
 
 export const rewriteJs = (js) => mapUrls(js, JS_URL_RE, '', imagePathFor)
 
-// Every images/ URL in a text, as {url, stem, ext, query}. A query followed by "${" is a template, not a literal.
-const IMG_RE = /https:\/\/framerusercontent\.com\/images\/([A-Za-z0-9_-]+)(\.[A-Za-z0-9]+)(?:\?([A-Za-z0-9=&._%-]*))?/g
+// Every images/ URL in a text, as {index, end, stem, ext, query}. A query followed by "${", "%", "+", "#" or "," is not a literal.
+const IMG_RE = /https:\/\/framerusercontent\.com\/images\/([A-Za-z0-9_-]+)(\.[A-Za-z0-9]+)(?:\?([A-Za-z0-9=&._-]+))?/g
 export function* imageMatches(text) {
   for (const m of text.matchAll(IMG_RE)) {
-    const literal = m[3] && !text.startsWith('${', m.index + m[0].length)
-    const query = literal ? m[3] : ''
-    const end = m.index + m[0].length
-    yield { index: m.index, end: literal || !m[3] ? end : end - m[3].length - 1, stem: m[1], ext: m[2], query }
+    const after = m.index + m[0].length
+    const hasQuery = m[3] !== undefined
+    const literal = hasQuery && !/^(?:\$\{|[%+#,])/.test(text.slice(after, after + 2))
+    yield { index: m.index, end: hasQuery && !literal ? after - m[3].length - 1 : after, stem: m[1], ext: m[2], query: literal ? m[3] : '' }
   }
 }
 
@@ -66,13 +66,13 @@ const CMS_PREFIX = /https:\/\/framerusercontent\.com\/(?=(?:images|assets)\/)/g
 const LOCAL_PREFIX = '/./_ext/framerusercontent.com/'
 // CMS files are addressed by byte offsets, so image/asset URLs must be rewritten at identical length:
 // "https://framerusercontent.com/" (30 bytes) -> "/./_ext/framerusercontent.com/" (30 bytes; browsers drop the "/./").
-export function rewriteCms(buf) {
+export function rewriteCms(buf, { variant = variantFile } = {}) {
   const text = buf.toString('latin1')
   let out = ''
   let last = 0
   for (const { index, end, stem, ext, query } of imageMatches(text)) {
     out += text.slice(last, index).replace(CMS_PREFIX, LOCAL_PREFIX)
-    out += LOCAL_PREFIX + 'images/' + (query ? variantFile(stem + ext, query) : stem + ext)
+    out += LOCAL_PREFIX + 'images/' + (query ? variant(stem + ext, query) : stem + ext)
     last = end
   }
   out += text.slice(last).replace(CMS_PREFIX, LOCAL_PREFIX)
