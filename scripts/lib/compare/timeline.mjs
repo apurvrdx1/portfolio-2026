@@ -1,4 +1,6 @@
 // Drives both sides in lockstep. `both(fn)` runs fn(page) on A and B; `shot(label)` diffs.
+import { microStepAfterNav, NAV_SETTLE_MS } from './navsync.mjs';
+
 const STEP = 50;
 
 export async function runTimeline({ both, settle, flush, shot, step, width, height, desktop }) {
@@ -44,7 +46,9 @@ export async function runTimeline({ both, settle, flush, shot, step, width, heig
       await act((p) => p.locator(sel).first().click({ force: true }));
       await both(settle);
       await flush();
-      await stepFor(2000, 2000);
+      // Remount window in 1 ms steps (see navsync.mjs); the rest in the usual steps.
+      await microStepAfterNav(step);
+      await stepFor(2000 - NAV_SETTLE_MS, 2000 - NAV_SETTLE_MS);
       // Park the pointer: otherwise the restored page puts a card under it and Chromium's
       // synthetic (real-time) mouse move starts the hover animation at a racy instant.
       await act((p) => p.mouse.move(0, 0));
@@ -52,7 +56,8 @@ export async function runTimeline({ both, settle, flush, shot, step, width, heig
       await act((p) => p.goBack());
       await both(settle);
       await flush();
-      await stepFor(500, 500);
+      await microStepAfterNav(step);
+      await stepFor(500 - NAV_SETTLE_MS, 500 - NAV_SETTLE_MS);
     }
   }
 }
