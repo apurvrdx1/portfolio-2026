@@ -4,3 +4,4 @@ playwright-report/
 .cache/
 .superpowers/
 .DS_Store
+compare-out/

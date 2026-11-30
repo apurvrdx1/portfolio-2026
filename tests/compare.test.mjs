@@ -1,0 +1,457 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { PNG } from 'pngjs';
+import { mulberry32, prngInitScript } from '../scripts/lib/compare/prng.mjs';
+import { diffRatio } from '../scripts/lib/compare/diff.mjs';
+import { buildReport, compareHydration } from '../scripts/lib/compare/report.mjs';
+import { parseArgs, ALL_PAGES } from '../scripts/lib/compare/args.mjs';
+
+const png = (w, h, px = []) => {
+  const p = new PNG({ width: w, height: h });
+  p.data.fill(255);
+  for (const [x, y] of px) { const i = (y * w + x) * 4; p.data[i] = 0; p.data[i + 1] = 0; p.data[i + 2] = 0; }
+  return PNG.sync.write(p);
+};
+
+test('mulberry32 is deterministic and in [0,1)', () => {
+  const a = mulberry32(1), b = mulberry32(1);
+  const sa = Array.from({ length: 5 }, a), sb = Array.from({ length: 5 }, b);
+  assert.deepEqual(sa, sb);
+  assert.ok(sa.every((v) => v >= 0 && v < 1));
+  assert.notDeepEqual(sa, Array.from({ length: 5 }, mulberry32(2)));
+  assert.equal(new Set(sa).size, 5);
+});
+
+test('init script reproduces the same sequence as mulberry32', () => {
+  const fn = new Function(`const window = {}; ${prngInitScript(1)}; return [Math.random(), Math.random()];`);
+  const ref = mulberry32(1);
+  assert.deepEqual(fn(), [ref(), ref()]);
+});
+
+test('diffRatio is 0 for identical buffers', () => {
+  assert.equal(diffRatio(png(10, 10), png(10, 10)), 0);
+});
+
+test('diffRatio > 0 when one pixel differs, and is the fraction', () => {
+  const r = diffRatio(png(10, 10), png(10, 10, [[3, 3]]));
+  assert.equal(r, 1 / 100);
+});
+
+test('diffRatio treats a size mismatch as fully different', () => {
+  assert.equal(diffRatio(png(10, 10), png(10, 12)), 1);
+});
+
+test('compareHydration flags icon count, pageerror, canvas, forbidden hosts', () => {
+  const ok = { icons: 5, pageErrors: 0, canvases: 1, forbidden: [] };
+  assert.deepEqual(compareHydration(ok, { ...ok }), []);
+  assert.deepEqual(compareHydration(ok, { ...ok, icons: 0 }).map((f) => f.check), ['icons']);
+  assert.deepEqual(compareHydration(ok, { ...ok, pageErrors: 1 }).map((f) => f.check), ['pageErrors']);
+  assert.deepEqual(compareHydration(ok, { ...ok, canvases: 0 }).map((f) => f.check), ['canvases']);
+  assert.deepEqual(compareHydration(ok, { ...ok, forbidden: ['https://framer.com/x'] }).map((f) => f.check), ['forbidden']);
+  // pageErrors on A do not matter; only B must be 0
+  assert.deepEqual(compareHydration({ ...ok, pageErrors: 2 }, ok), []);
+});
+
+test('parseArgs applies defaults', () => {
+  const a = parseArgs(['--b', 'http://localhost:8080']);
+  assert.equal(a.a, 'https://www.apurvray.com');
+  assert.equal(a.b, 'http://localhost:8080');
+  assert.deepEqual(a.widths, [1440, 810, 390]);
+  assert.equal(a.pages.length, 6);
+  assert.deepEqual(a.pages, ALL_PAGES);
+  assert.equal(a.out, 'compare-out');
+  assert.equal(a.maxRatio, 0.001);
+  assert.equal(a.video, false);
+  assert.equal(a.injectCssB, false);
+});
+
+test('parseArgs overrides and requires --b', () => {
+  const a = parseArgs(['--b', 'x', '--pages', '/,/portfolio/zipline', '--widths', '1440', '--max-ratio', '0.5', '--video', '--inject-css-b']);
+  assert.deepEqual(a.pages, ['/', '/portfolio/zipline']);
+  assert.deepEqual(a.widths, [1440]);
+  assert.equal(a.maxRatio, 0.5);
+  assert.equal(a.video, true);
+  assert.equal(a.injectCssB, true);
+  assert.throws(() => parseArgs([]), /--b/);
+});
+
+test('compareHydration ignores forbidden hosts only when allowForbidden is set', () => {
+  const ok = { icons: 5, pageErrors: 0, canvases: 1, forbidden: [] };
+  const bad = { ...ok, forbidden: ['https://framer.com/x'] };
+  assert.deepEqual(compareHydration(ok, bad, { allowForbidden: true }), []);
+  assert.deepEqual(compareHydration(ok, { ...bad, icons: 0 }, { allowForbidden: true }).map((f) => f.check), ['icons']);
+});
+
+test('parseArgs reads --allow-forbidden-b (calibration only)', () => {
+  assert.equal(parseArgs(['--b', 'x']).allowForbiddenB, false);
+  assert.equal(parseArgs(['--b', 'x', '--allow-forbidden-b']).allowForbiddenB, true);
+});
+
+test('init script exposes window.__seedRandom to restart the sequence', () => {
+  const real = Math.random;
+  try {
+    const fn = new Function('window', `${prngInitScript(1)}; return window;`);
+    const w = {};
+    fn(w);
+    const first = [Math.random(), Math.random()];
+    Math.random();
+    w.__seedRandom(1);
+    assert.deepEqual([Math.random(), Math.random()], first);
+    w.__seedRandom(2);
+    assert.notDeepEqual([Math.random()], [first[0]]);
+  } finally { Math.random = real; }
+});
+
+test('init script reseeds on popstate so back-navigation remounts draw the same sequence', () => {
+  const real = Math.random;
+  try {
+    const fn = new Function('window', `${prngInitScript(7)}; return window;`);
+    const handlers = {};
+    const w = { addEventListener: (type, h) => { handlers[type] = h; } };
+    fn(w);
+    const first = [Math.random(), Math.random()];
+    Math.random();
+    assert.equal(typeof handlers.popstate, 'function');
+    handlers.popstate();
+    assert.deepEqual([Math.random(), Math.random()], first);
+  } finally { Math.random = real; }
+});
+
+// ---- noise-aware decision ----
+import { decideFrame, dilateMask, maskFromRects } from '../scripts/lib/compare/decide.mjs';
+import { diffFrame } from '../scripts/lib/compare/diff.mjs';
+
+const W = 200, H = 100;
+const rect = (x, y, w, h) => ({ x, y, w, h });
+const mk = (...rs) => maskFromRects(W, H, rs);
+const dec = (ab, aa, maxRatio = 0.001) => decideFrame({
+  maskAB: ab, maskAA: aa,
+  ratioAB: ab ? ab.count / (W * H) : 0, ratioAA: aa ? aa.count / (W * H) : 0, maxRatio,
+});
+
+test('decideFrame: noise-only diff passes and is flagged noise', () => {
+  const noise = mk(rect(50, 40, 20, 10));
+  const r = dec(mk(rect(52, 41, 10, 5)), noise);
+  assert.equal(r.fail, false);
+  assert.equal(r.noise, true);
+});
+
+test('decideFrame: mirror-only diff (A vs A-prime identical) fails', () => {
+  const r = dec(mk(rect(50, 40, 20, 10)), mk());
+  assert.equal(r.fail, true);
+  assert.equal(r.noise, false);
+});
+
+test('decideFrame: noise plus an extra diff outside the noise region fails', () => {
+  const noise = mk(rect(50, 40, 20, 10));
+  const r = dec(mk(rect(50, 40, 20, 10), rect(150, 80, 20, 10)), noise);
+  assert.equal(r.fail, true);
+});
+
+test('decideFrame: same region but more than 2x the noise ratio fails', () => {
+  const noise = mk(rect(50, 40, 10, 10));
+  // inside the 4px dilation of the noise box, but 5x the area of the noise
+  const ab = mk(rect(46, 36, 18, 18));
+  assert.ok(ab.count > 2 * noise.count);
+  assert.equal(dec(ab, noise).fail, true);
+});
+
+test('decideFrame: a diff just beyond the 4px dilation counts as outside noise', () => {
+  const noise = mk(rect(50, 40, 10, 10));
+  assert.equal(dec(mk(rect(50, 40, 10, 10), rect(65, 40, 3, 3)), noise).fail, true);
+  assert.equal(dec(mk(rect(50, 40, 10, 10), rect(63, 40, 1, 1)), noise, 0).fail, false);
+});
+
+test('decideFrame: ratio at or under maxRatio passes with no noise', () => {
+  assert.equal(dec(mk(rect(0, 0, 4, 5)), mk(), 0.001).fail, false); // 20/20000 = 0.001
+  assert.equal(dec(mk(rect(0, 0, 4, 6)), mk(), 0.001).fail, true);
+});
+
+test('decideFrame: identical frames are not noise and do not fail', () => {
+  const r = dec(mk(), mk());
+  assert.deepEqual(r, { fail: false, noise: false });
+});
+
+test('decideFrame without a baseline falls back to the plain threshold', () => {
+  const r = decideFrame({ maskAB: mk(rect(0, 0, 10, 10)), ratioAB: 100 / (W * H), maskAA: null, ratioAA: null, maxRatio: 0.001 });
+  assert.equal(r.fail, true);
+  assert.equal(r.noise, false);
+});
+
+test('dilateMask grows by exactly the radius (Chebyshev)', () => {
+  const d = dilateMask(mk(rect(100, 50, 1, 1)), 4);
+  const at = (x, y) => d.data[y * W + x];
+  assert.equal(at(104, 54), 1);
+  assert.equal(at(96, 46), 1);
+  assert.equal(at(105, 50), 0);
+  assert.equal(at(100, 45), 0);
+});
+
+test('diffFrame returns a mask whose count matches the ratio', () => {
+  const f = diffFrame(png(10, 10), png(10, 10, [[3, 3], [4, 4]]));
+  assert.equal(f.mask.count, 2);
+  assert.equal(f.ratio, 2 / 100);
+  assert.equal(f.mask.data[3 * 10 + 3], 1);
+  assert.equal(f.mask.data[0], 0);
+  assert.ok(f.diffPng.length > 0);
+});
+
+test('diffFrame treats size mismatch as a full mask', () => {
+  const f = diffFrame(png(10, 10), png(10, 12));
+  assert.equal(f.ratio, 1);
+  assert.equal(f.mask.count, 100);
+});
+
+test('buildReport records ratios, noise frames and both ratios for failing frames', () => {
+  const rep = buildReport([{ path: '/', width: 390, frames: [
+    { ratioAB: 0, ratioAA: 0, fail: false, noise: false },
+    { ratioAB: 0.01, ratioAA: 0.01, fail: false, noise: true },
+    { ratioAB: 0.02, ratioAA: 0, fail: true, noise: false },
+  ] }]);
+  const p = rep.pages[0];
+  assert.equal(p.frames, 3);
+  assert.equal(p.maxRatio, 0.02);
+  assert.deepEqual(p.failingFrames, [2]);
+  assert.deepEqual(p.noiseFrames, [1]);
+  assert.deepEqual(p.failingDetail, [{ frame: 2, ratioAB: 0.02, ratioAA: 0 }]);
+  assert.equal(rep.failed, true);
+});
+
+test('parseArgs: baseline defaults on and --no-baseline turns it off', () => {
+  assert.equal(parseArgs(['--b', 'x']).baseline, true);
+  assert.equal(parseArgs(['--b', 'x', '--no-baseline']).baseline, false);
+  assert.equal(parseArgs(['--b', 'x', '--baseline']).baseline, true);
+});
+
+// ---- IntersectionObserver delivery is made deterministic ----
+import { ioSyncInitScript } from '../scripts/lib/compare/iosync.mjs';
+
+function ioHarness() {
+  class RealIO {
+    constructor(cb) { this.cb = cb; this.pending = []; RealIO.last = this; }
+    observe() {} unobserve() {} disconnect() {}
+    takeRecords() { const r = this.pending; this.pending = []; return r; }
+    fire(entries) { this.cb(entries, this); } // what the browser does on its own, mid-step
+  }
+  const w = { IntersectionObserver: RealIO };
+  new Function('window', ioSyncInitScript())(w);
+  return { w, RealIO };
+}
+
+test('IO wrapper does not deliver entries until __flushIO is called', () => {
+  const { w, RealIO } = ioHarness();
+  const seen = [];
+  new w.IntersectionObserver((e) => seen.push(...e));
+  RealIO.last.fire(['mid-step']);          // browser delivers on its own schedule
+  RealIO.last.pending.push('pending');     // recorded but not yet delivered
+  assert.deepEqual(seen, []);
+  w.__flushIO();
+  assert.deepEqual(seen, ['mid-step', 'pending']);
+  w.__flushIO();
+  assert.deepEqual(seen, ['mid-step', 'pending']);
+});
+
+test('IO wrapper passes the observer as callback this/arg and supports takeRecords and disconnect', () => {
+  const { w, RealIO } = ioHarness();
+  let arg;
+  const obs = new w.IntersectionObserver((e, o) => { arg = o; });
+  RealIO.last.fire(['x']);
+  assert.deepEqual(obs.takeRecords(), ['x']);
+  RealIO.last.fire(['y']);
+  w.__flushIO();
+  assert.equal(arg, obs);
+  obs.disconnect();
+  RealIO.last.fire(['z']);
+  arg = null;
+  w.__flushIO();
+  assert.equal(arg, null);
+});
+
+// ---- review fixes: pin the surviving mutations ----
+const px = (w, h, color, pixels) => {
+  const p = new PNG({ width: w, height: h });
+  p.data.fill(255);
+  for (const [x, y] of pixels) { const i = (y * w + x) * 4; p.data[i] = color; p.data[i + 1] = color; p.data[i + 2] = color; }
+  return PNG.sync.write(p);
+};
+
+test('decideFrame: 2.5x the noise ratio inside the noise region fails (pins the 2x multiplier)', () => {
+  const noise = mk(rect(50, 40, 10, 10));            // 100 px
+  const ab = mk(rect(47, 37, 16, 16));               // 256 px = 2.56x, all within noise dilated by 4
+  assert.ok(ab.count > 2 * noise.count && ab.count < 3 * noise.count);
+  assert.equal(dec(ab, noise).fail, true);
+});
+
+test('decideFrame: exactly 2x noise inside the region passes (pins the 2x multiplier from below)', () => {
+  const noise = mk(rect(50, 40, 10, 10));
+  const ab = mk(rect(50, 40, 10, 10), rect(46, 40, 4, 10), rect(60, 40, 4, 10)); // 180 px <= 200
+  assert.equal(dec(ab, noise).fail, false);
+});
+
+test('decideFrame: radius boundary is exactly 4 px (4 passes, 5 fails), horizontally and vertically', () => {
+  const noise = mk(rect(50, 40, 10, 10)); // x 50..59, y 40..49
+  const withPx = (x, y) => mk(rect(50, 40, 10, 10), rect(x, y, 1, 1));
+  assert.equal(dec(withPx(63, 40), noise, 0).fail, false);
+  assert.equal(dec(withPx(64, 40), noise, 0).fail, true);
+  assert.equal(dec(withPx(46, 40), noise, 0).fail, false);
+  assert.equal(dec(withPx(45, 40), noise, 0).fail, true);
+  assert.equal(dec(withPx(50, 53), noise, 0).fail, false);
+  assert.equal(dec(withPx(50, 54), noise, 0).fail, true);
+  assert.equal(dec(withPx(50, 36), noise, 0).fail, false);
+  assert.equal(dec(withPx(50, 35), noise, 0).fail, true);
+});
+
+test('decideFrame: an unstable baseline (A vs A-prime > 5%) fails with a reason, even if A vs B is clean', () => {
+  const big = mk(rect(0, 0, 100, 20)); // 2000/20000 = 10%
+  const r = decideFrame({ maskAB: mk(), ratioAB: 0, maskAA: big, ratioAA: big.count / (W * H), maxRatio: 0.001 });
+  assert.equal(r.fail, true);
+  assert.equal(r.reason, 'baseline unstable');
+  const ok = mk(rect(0, 0, 100, 10)); // exactly 5%: still allowed
+  assert.equal(decideFrame({ maskAB: mk(), ratioAB: 0, maskAA: ok, ratioAA: 0.05, maxRatio: 0.001 }).fail, false);
+});
+
+test('diffFrame: size mismatch yields an all-ones mask', () => {
+  const f = diffFrame(png(10, 10), png(10, 12));
+  assert.equal(f.mask.data.length, 100);
+  assert.ok(f.mask.data.every((v) => v === 1));
+});
+
+test('diffFrame uses the real threshold: a 40/255 colour change is detected, a 10/255 one is not', () => {
+  assert.ok(diffFrame(px(10, 10, 255, []), px(10, 10, 215, [[3, 3]])).ratio > 0);
+  assert.equal(diffFrame(px(10, 10, 255, []), px(10, 10, 245, [[3, 3]])).ratio, 0);
+});
+
+test('parseArgs rejects unknown arguments such as a typo', () => {
+  assert.throws(() => parseArgs(['--b', 'x', '--no-basline']), /unknown argument --no-basline/);
+});
+
+test('parseArgs rejects bad --max-ratio, empty --pages / --widths and non-numeric widths', () => {
+  const bad = (...a) => parseArgs(['--b', 'x', ...a]);
+  assert.throws(() => bad('--max-ratio', 'abc'), /max-ratio/);
+  assert.throws(() => bad('--max-ratio', '-0.1'), /max-ratio/);
+  assert.throws(() => bad('--max-ratio', 'Infinity'), /max-ratio/);
+  assert.throws(() => bad('--pages', ''), /pages/);
+  assert.throws(() => bad('--pages', ',,'), /pages/);
+  assert.throws(() => bad('--widths', ''), /widths/);
+  assert.throws(() => bad('--widths', '1440,abc'), /widths/);
+  assert.throws(() => bad('--widths', '0'), /widths/);
+  assert.equal(bad('--max-ratio', '0').maxRatio, 0);
+});
+
+// ---- pure page checks ----
+import { isForbidden, FORBIDDEN_HOSTS, pickIconCount, canvasHasContent } from '../scripts/lib/compare/pagechecks.mjs';
+import { finalize, judgeFrame } from '../scripts/lib/compare/verdict.mjs';
+
+test('isForbidden matches every forbidden host and its subdomains', () => {
+  assert.deepEqual(FORBIDDEN_HOSTS, ['framer.com', 'framerusercontent.com', 'events.framer.com', 'framer.website', 'framerstatic.com']);
+  for (const h of FORBIDDEN_HOSTS) {
+    assert.equal(isForbidden(`https://${h}/x?y=1`), true, h);
+    assert.equal(isForbidden(`https://sub.${h}/x`), true, `sub.${h}`);
+  }
+  assert.equal(isForbidden('https://app.framerstatic.com/chunk.mjs'), true);
+});
+
+test('isForbidden does not match look-alikes, allowed hosts or garbage', () => {
+  for (const u of ['https://notframer.com/', 'https://framer.com.evil.io/', 'https://fonts.gstatic.com/s/x.woff2',
+    'https://www.apurvray.com/', 'http://localhost:4173/', 'not a url', '']) assert.equal(isForbidden(u), false, u);
+});
+
+test('pickIconCount prefers Icon-scoped svgs and falls back to all svgs', () => {
+  assert.equal(pickIconCount({ scoped: 5, all: 20 }), 5);
+  assert.equal(pickIconCount({ scoped: 0, all: 20 }), 20);
+  assert.equal(pickIconCount({ scoped: 0, all: 0 }), 0);
+});
+
+test('canvasHasContent: differing data-url length means painted; tainted counts as painted', () => {
+  assert.equal(canvasHasContent({ len: 5000, blankLen: 1200, tainted: false }), true);
+  assert.equal(canvasHasContent({ len: 1200, blankLen: 1200, tainted: false }), false);
+  assert.equal(canvasHasContent({ len: 0, blankLen: 0, tainted: true }), true);
+});
+
+// ---- verdict wiring ----
+const okH = { icons: 5, pageErrors: 0, canvases: 1, forbidden: [] };
+const cleanFrame = { ratioAB: 0, ratioAA: 0, maskAB: null, maskAA: null };
+const page = (frames = [cleanFrame, cleanFrame]) => ({ path: '/', width: 1440, frames });
+const pairs = (o = {}) => [{ key: '/@1440', a: okH, b: okH, a2: okH, ...o }];
+const args0 = { maxRatio: 0.001, allowForbiddenB: false };
+
+test('finalize: a clean run passes with exit code 0', () => {
+  const v = finalize([page()], pairs(), args0);
+  assert.equal(v.failed, false);
+  assert.equal(v.exitCode, 0);
+  assert.equal(v.report.failed, false);
+});
+
+test('finalize: a hydration failure fails the run and sets exit code 1', () => {
+  const v = finalize([page()], pairs({ b: { ...okH, icons: 0 } }), args0);
+  assert.equal(v.failed, true);
+  assert.equal(v.exitCode, 1);
+  assert.deepEqual(v.report.hydration['/@1440'].failures.map((f) => f.check), ['icons']);
+});
+
+test('finalize: hydration compares A to B, not A to A-prime', () => {
+  // A-prime is broken but A and B agree: hydration against B is fine (baseline check flags A-prime separately)
+  const v = finalize([page()], pairs({ a2: { ...okH, icons: 0 } }), args0);
+  assert.deepEqual(v.report.hydration['/@1440'].failures, []);
+  // B equals A-prime but differs from A: must still fail
+  const w = finalize([page()], pairs({ b: { ...okH, icons: 0 }, a2: { ...okH, icons: 0 } }), args0);
+  assert.deepEqual(w.report.hydration['/@1440'].failures.map((f) => f.check), ['icons']);
+  assert.equal(w.failed, true);
+});
+
+test('finalize: A-prime hydration that differs from A is a harness failure', () => {
+  for (const bad of [{ icons: 0 }, { canvases: 0 }]) {
+    const v = finalize([page()], pairs({ a2: { ...okH, ...bad } }), args0);
+    assert.equal(v.failed, true);
+    assert.equal(v.report.hydration['/@1440'].baselineFailures.length, 1);
+  }
+  assert.equal(finalize([page()], pairs({ a2: null }), args0).failed, false);
+});
+
+test('finalize: allowForbidden comes from args.allowForbiddenB', () => {
+  const dirty = { b: { ...okH, forbidden: ['https://framer.com/x'] } };
+  assert.equal(finalize([page()], pairs(dirty), { ...args0, allowForbiddenB: false }).failed, true);
+  assert.equal(finalize([page()], pairs(dirty), { ...args0, allowForbiddenB: true }).failed, false);
+});
+
+test('finalize: maxRatio from args reaches decideFrame', () => {
+  const maskAB = mk(rect(0, 0, 10, 10)); // 100/20000 = 0.005
+  const frame = { ratioAB: 0.005, ratioAA: null, maskAB, maskAA: null };
+  assert.equal(finalize([page([frame])], pairs(), { ...args0, maxRatio: 0.001 }).failed, true);
+  assert.equal(finalize([page([frame])], pairs(), { ...args0, maxRatio: 0.005 }).failed, false);
+  assert.equal(judgeFrame(frame, { maxRatio: 0.01 }).fail, false);
+});
+
+test('finalize: noise-aware decision is applied per frame and an unstable baseline fails', () => {
+  const noise = mk(rect(50, 40, 10, 10));
+  const inside = { ratioAB: 50 / (W * H), ratioAA: noise.count / (W * H), maskAB: mk(rect(52, 42, 5, 10)), maskAA: noise };
+  assert.equal(finalize([page([inside])], pairs(), { ...args0, maxRatio: 0.0001 }).failed, false);
+  const unstable = { ratioAB: 0, ratioAA: 0.2, maskAB: null, maskAA: null };
+  const v = finalize([page([unstable])], pairs(), args0);
+  assert.equal(v.failed, true);
+  assert.equal(v.report.pages[0].failingDetail[0].reason, 'baseline unstable');
+});
+
+test('finalize: zero frames compared (or no pages) means failed', () => {
+  assert.equal(finalize([page([])], pairs(), args0).failed, true);
+  assert.equal(finalize([], [], args0).failed, true);
+  assert.equal(finalize([page([]), page()], [...pairs(), ...pairs()], args0).exitCode, 1);
+});
+
+test('finalize: report.failed mirrors the verdict (zero frames, hydration)', () => {
+  assert.equal(finalize([page([])], pairs(), args0).report.failed, true);
+  assert.equal(finalize([page()], pairs({ b: { ...okH, icons: 0 } }), args0).report.failed, true);
+  assert.equal(finalize([page()], pairs(), args0).report.failed, false);
+});
+
+test('decideFrame: an over-threshold frame whose masks are missing cannot be excused as noise', () => {
+  const ab = mk(rect(50, 40, 10, 10));
+  const base = { ratioAB: 0.005, ratioAA: 0.004, maxRatio: 0.001 };
+  assert.equal(decideFrame({ ...base, maskAB: ab, maskAA: null }).fail, true);
+  assert.equal(decideFrame({ ...base, maskAB: null, maskAA: ab }).fail, true);
+});
+
+test('parseArgs: an empty --widths value is rejected as empty, not as a zero width', () => {
+  assert.throws(() => parseArgs(['--b', 'x', '--widths', ',']), /widths/);
+  assert.deepEqual(parseArgs(['--b', 'x', '--widths', '1440,']).widths, [1440]);
+});
