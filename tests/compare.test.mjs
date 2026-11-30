@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PNG } from 'pngjs';
-import { mulberry32, prngInitScript } from '../scripts/lib/compare/prng.mjs';
+import { mulberry32, prngInitScript, callerKey, streamSeed } from '../scripts/lib/compare/prng.mjs';
 import { diffRatio } from '../scripts/lib/compare/diff.mjs';
 import { buildReport, compareHydration } from '../scripts/lib/compare/report.mjs';
 import { parseArgs, ALL_PAGES } from '../scripts/lib/compare/args.mjs';
@@ -22,10 +22,69 @@ test('mulberry32 is deterministic and in [0,1)', () => {
   assert.equal(new Set(sa).size, 5);
 });
 
-test('init script reproduces the same sequence as mulberry32', () => {
-  const fn = new Function(`const window = {}; ${prngInitScript(1)}; return [Math.random(), Math.random()];`);
-  const ref = mulberry32(1);
-  assert.deepEqual(fn(), [ref(), ref()]);
+// Run `body` with a freshly installed init script; Math.random is always restored.
+const withPrng = (seed, body, win = {}) => {
+  const real = Math.random;
+  try {
+    new Function('window', `${prngInitScript(seed)}`)(win);
+    return body(win);
+  } finally { Math.random = real; }
+};
+// A function whose stack frame reports `url`, i.e. "a call made from the script at url".
+const fromScript = (url) => new Function(`return function drawFrom() { return Math.random(); }\n//# sourceURL=${url}`)();
+const LIVE = 'https://framerusercontent.com/sites/s1/Canvas.abc.mjs';
+const MIRROR = 'http://localhost:4176/_ext/framerusercontent.com/sites/s1/Canvas.abc.mjs';
+
+test('each calling script draws mulberry32 seeded by (seed, its normalized URL)', () => {
+  withPrng(1, () => {
+    const draw = fromScript(LIVE);
+    const ref = mulberry32(streamSeed(1, '/sites/s1/Canvas.abc.mjs'));
+    assert.deepEqual([draw(), draw(), draw()], [ref(), ref(), ref()]);
+  });
+});
+
+test('another script drawing in between does not shift a script\'s sequence', () => {
+  const alone = withPrng(1, () => { const a = fromScript(LIVE); return [a(), a(), a()]; });
+  const interleaved = withPrng(1, () => {
+    const a = fromScript(LIVE), other = fromScript('https://events.framer.com/script');
+    other(); const x = a(); other(); other(); const y = a(); other(); return [x, y, a()];
+  });
+  assert.deepEqual(interleaved, alone);
+});
+
+test('the same script gets the same sequence on live and on the mirror origin', () => {
+  const live = withPrng(1, () => { const a = fromScript(LIVE); return [a(), a()]; });
+  const mirror = withPrng(1, () => { const a = fromScript(MIRROR); return [a(), a()]; });
+  assert.deepEqual(mirror, live);
+});
+
+test('different scripts get different sequences', () => {
+  withPrng(1, () => {
+    assert.notEqual(fromScript(LIVE)(), fromScript('https://framerusercontent.com/sites/s1/Canvas.abd.mjs')());
+  });
+});
+
+test('__seedRandom restarts every script\'s stream', () => {
+  withPrng(1, (w) => {
+    const a = fromScript(LIVE), b = fromScript('https://framerusercontent.com/sites/s1/Other.mjs');
+    const first = [a(), b()];
+    a(); b(); a();
+    w.__seedRandom(1);
+    assert.deepEqual([a(), b()], first);
+    w.__seedRandom(2);
+    assert.notEqual(a(), first[0]);
+  });
+});
+
+test('callerKey normalizes origin, /_ext/<host>, query and line numbers; inline scripts key on the document path', () => {
+  const f = (u) => callerKey(`    at fn (${u}:1:985)`);
+  assert.equal(f(LIVE), '/sites/s1/Canvas.abc.mjs');
+  assert.equal(f(MIRROR), '/sites/s1/Canvas.abc.mjs');
+  assert.equal(f('https://events.framer.com/script?v=2'), '/script');
+  assert.equal(callerKey('    at https://framerusercontent.com/sites/s1/Canvas.abc.mjs?x=1:8:59947'), '/sites/s1/Canvas.abc.mjs');
+  assert.equal(f('https://www.apurvray.com/'), '/');
+  assert.equal(f('http://localhost:4176/portfolio/zipline'), '/portfolio/zipline');
+  assert.equal(callerKey(undefined), 'unknown');
 });
 
 test('diffRatio is 0 for identical buffers', () => {
