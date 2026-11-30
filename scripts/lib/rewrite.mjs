@@ -89,7 +89,14 @@ const SCRIPT_RE = /(<script\b[^>]*>)([\s\S]*?)(<\/script>)/g
 const SOCIAL_META_RE = /<meta\b[^>]*\b(?:property="og:image"|name="twitter:image")[^>]*>/g
 const CHARSET = '<meta charset="utf-8">'
 
-export function rewriteHtml(html, { importMap, shimSrc }) {
+// GitHub Pages serves 404.html for /portfolio/zipline/ where Framer 308-redirects to /portfolio/zipline.
+const TRAILING_SLASH_SCRIPT = '<script data-trailing-slash>(function(l){var p=l.pathname;if(p.length>1&&p.charAt(p.length-1)==="/"){l.replace((p.replace(/\\/+$/,"")||"/")+l.search+l.hash)}})(location)</script>'
+
+export function rewriteHtml(html, { importMap, shimSrc, redirectTrailingSlash = false, strict = false }) {
+  if (strict) {
+    const n = html.split(CHARSET).length - 1
+    if (n !== 1) throw new Error(`rewriteHtml: expected exactly 1 ${CHARSET}, found ${n}`)
+  }
   const stripped = STRIP_PATTERNS.reduce((out, re) => out.replace(re, ''), html)
   const social = stripped.replace(SOCIAL_META_RE, (tag) => mapUrls(tag, FUC_URL_RE, ORIGIN))
   const mapAttr = (t) => mapUrls(t, FUC_URL_RE, '', imagePathFor)
@@ -104,5 +111,7 @@ export function rewriteHtml(html, { importMap, shimSrc }) {
   parts.push(mapAttr(social.slice(last)))
   const out = parts.join('')
   const inject = `<script type="importmap">${JSON.stringify(importMap)}</script><script src="${shimSrc}"></script>`
-  return out.replace(CHARSET, CHARSET + inject)
+  const result = out.replace(CHARSET, CHARSET + (redirectTrailingSlash ? TRAILING_SLASH_SCRIPT : '') + inject)
+  if (strict && result.split('type="importmap"').length - 1 !== 1) throw new Error('rewriteHtml: importmap not injected exactly once')
+  return result
 }

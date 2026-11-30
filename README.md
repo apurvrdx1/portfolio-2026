@@ -4,11 +4,13 @@ A static mirror of the Framer-hosted portfolio at https://www.apurvray.com, serv
 
 ## Re-mirror
 
+> **Warning: re-mirroring only works while the Framer site is still live and is the origin.** After the DNS cutover, `www.apurvray.com` serves this mirror, not Framer. `npm run mirror` now refuses to mirror a mirror: it aborts if any fetched page already contains the fetch shim or an import map. Once Framer is cancelled, `site/` can no longer be regenerated, so treat the committed `site/` as the source of truth and edit it by hand.
+
 ```sh
 npm run mirror
 ```
 
-Runs `scripts/mirror.mjs`: downloads the live pages, module closure, icons, images and CMS data, rewrites them to local paths, and writes the result to `site/`. It exits non-zero if any download fails.
+Runs `scripts/mirror.mjs`: downloads the live pages, module closure, icons, images and CMS data, rewrites them to local paths, and writes the result to `site/`. It builds into a temporary directory and swaps it into `site/` only on success, so a failed run leaves the current `site/` untouched. It exits non-zero, and keeps `site/`, if any download fails, if modules, images or CMS come back empty, if an icon used by a module has no import-map entry, or if the source is already a mirror. Downloads time out after 30 s and are retried up to 3 times with backoff. It also writes `site/.nojekyll`.
 
 ## Compare against the live site
 
@@ -33,7 +35,13 @@ Edits made only in the HTML get overwritten by hydration. Note that `npm run mir
 
 ## Custom domain
 
-Set the domain through the API. Do not add a `CNAME` file; the workflow deploy ignores it.
+Enable Pages with the workflow build type first (once per repository):
+
+```sh
+gh api -X POST repos/<owner>/portfolio-2026/pages -f build_type=workflow
+```
+
+Then set the domain through the API. Do not add a `CNAME` file; the workflow deploy ignores it.
 
 ```sh
 gh api -X PUT repos/<owner>/portfolio-2026/pages -f cname=www.apurvray.com
