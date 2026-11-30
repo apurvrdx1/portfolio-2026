@@ -8,6 +8,7 @@ import { diffFrame } from './diff.mjs';
 import { finalize } from './verdict.mjs';
 import { openSide, load, settle, hydration } from './session.mjs';
 import { runTimeline } from './timeline.mjs';
+import { alignStartClocks } from './clocksync.mjs';
 
 const slug = (p) => (p === '/' ? 'home' : p.replace(/^\/|\/$/g, '').replace(/\//g, '_'));
 const SETTLE_MS = 60;
@@ -65,6 +66,7 @@ async function comparePage(browser, args, path, width) {
       if (aa.diffPng) writeFileSync(join(dir, `frame-${n}-noise-diff.png`), aa.diffPng);
     }
   };
+  await alignStartClocks(sides.map((s) => s.page)); // equal performance.now at document start
   await Promise.all([load(A, args.a + path), load(B, args.b + path), ...(A2 ? [load(A2, args.a + path)] : [])]);
   // Let hydration/lazy imports finish in real time (clock is paused) before the first step.
   await new Promise((r) => setTimeout(r, PRE_STEP_MS));
