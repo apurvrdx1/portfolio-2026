@@ -112,8 +112,10 @@ test('compareHydration flags icon count, pageerror, canvas, forbidden hosts', ()
 });
 
 test('parseArgs applies defaults', () => {
-  const a = parseArgs(['--b', 'http://localhost:8080']);
-  assert.equal(a.a, 'https://www.apurvray.com');
+  const a = parseArgs(['--a', 'https://live.example', '--b', 'http://localhost:8080']);
+  assert.equal(a.a, 'https://live.example');
+  assert.equal(a.dpr, 1);
+  assert.equal(a.maxNoiseFrames, 0.25);
   assert.equal(a.b, 'http://localhost:8080');
   assert.deepEqual(a.widths, [1440, 810, 390]);
   assert.equal(a.pages.length, 6);
@@ -125,13 +127,13 @@ test('parseArgs applies defaults', () => {
 });
 
 test('parseArgs overrides and requires --b', () => {
-  const a = parseArgs(['--b', 'x', '--pages', '/,/portfolio/zipline', '--widths', '1440', '--max-ratio', '0.5', '--video', '--inject-css-b']);
+  const a = parseArgs(['--a', 'https://live.example', '--b', 'http://b.example', '--pages', '/,/portfolio/zipline', '--widths', '1440', '--max-ratio', '0.5', '--video', '--inject-css-b']);
   assert.deepEqual(a.pages, ['/', '/portfolio/zipline']);
   assert.deepEqual(a.widths, [1440]);
   assert.equal(a.maxRatio, 0.5);
   assert.equal(a.video, true);
   assert.equal(a.injectCssB, true);
-  assert.throws(() => parseArgs([]), /--b/);
+  assert.throws(() => parseArgs(['--a', 'https://live.example']), /--b/);
 });
 
 test('compareHydration ignores forbidden hosts only when allowForbidden is set', () => {
@@ -142,8 +144,8 @@ test('compareHydration ignores forbidden hosts only when allowForbidden is set',
 });
 
 test('parseArgs reads --allow-forbidden-b (calibration only)', () => {
-  assert.equal(parseArgs(['--b', 'x']).allowForbiddenB, false);
-  assert.equal(parseArgs(['--b', 'x', '--allow-forbidden-b']).allowForbiddenB, true);
+  assert.equal(parseArgs(['--a', 'https://live.example', '--b', 'http://b.example']).allowForbiddenB, false);
+  assert.equal(parseArgs(['--a', 'https://live.example', '--b', 'http://b.example', '--allow-forbidden-b']).allowForbiddenB, true);
 });
 
 test('init script exposes window.__seedRandom to restart the sequence', () => {
@@ -277,9 +279,9 @@ test('buildReport records ratios, noise frames and both ratios for failing frame
 });
 
 test('parseArgs: baseline defaults on and --no-baseline turns it off', () => {
-  assert.equal(parseArgs(['--b', 'x']).baseline, true);
-  assert.equal(parseArgs(['--b', 'x', '--no-baseline']).baseline, false);
-  assert.equal(parseArgs(['--b', 'x', '--baseline']).baseline, true);
+  assert.equal(parseArgs(['--a', 'https://live.example', '--b', 'http://b.example']).baseline, true);
+  assert.equal(parseArgs(['--a', 'https://live.example', '--b', 'http://b.example', '--no-baseline']).baseline, false);
+  assert.equal(parseArgs(['--a', 'https://live.example', '--b', 'http://b.example', '--baseline']).baseline, true);
 });
 
 // ---- IntersectionObserver delivery is made deterministic ----
@@ -381,11 +383,11 @@ test('diffFrame uses the real threshold: a 40/255 colour change is detected, a 1
 });
 
 test('parseArgs rejects unknown arguments such as a typo', () => {
-  assert.throws(() => parseArgs(['--b', 'x', '--no-basline']), /unknown argument --no-basline/);
+  assert.throws(() => parseArgs(['--a', 'https://live.example', '--b', 'http://b.example', '--no-basline']), /unknown argument --no-basline/);
 });
 
 test('parseArgs rejects bad --max-ratio, empty --pages / --widths and non-numeric widths', () => {
-  const bad = (...a) => parseArgs(['--b', 'x', ...a]);
+  const bad = (...a) => parseArgs(['--a', 'https://live.example', '--b', 'http://b.example', ...a]);
   assert.throws(() => bad('--max-ratio', 'abc'), /max-ratio/);
   assert.throws(() => bad('--max-ratio', '-0.1'), /max-ratio/);
   assert.throws(() => bad('--max-ratio', 'Infinity'), /max-ratio/);
@@ -484,7 +486,7 @@ test('finalize: maxRatio from args reaches decideFrame', () => {
 test('finalize: noise-aware decision is applied per frame and an unstable baseline fails', () => {
   const noise = mk(rect(50, 40, 10, 10));
   const inside = { ratioAB: 50 / (W * H), ratioAA: noise.count / (W * H), maskAB: mk(rect(52, 42, 5, 10)), maskAA: noise };
-  assert.equal(finalize([page([inside])], pairs(), { ...args0, maxRatio: 0.0001 }).failed, false);
+  assert.equal(finalize([page([inside])], pairs(), { ...args0, maxRatio: 0.0001, maxNoiseFrames: 1 }).failed, false);
   const unstable = { ratioAB: 0, ratioAA: 0.2, maskAB: null, maskAA: null };
   const v = finalize([page([unstable])], pairs(), args0);
   assert.equal(v.failed, true);
@@ -511,6 +513,155 @@ test('decideFrame: an over-threshold frame whose masks are missing cannot be exc
 });
 
 test('parseArgs: an empty --widths value is rejected as empty, not as a zero width', () => {
-  assert.throws(() => parseArgs(['--b', 'x', '--widths', ',']), /widths/);
-  assert.deepEqual(parseArgs(['--b', 'x', '--widths', '1440,']).widths, [1440]);
+  assert.throws(() => parseArgs(['--a', 'https://live.example', '--b', 'http://b.example', '--widths', ',']), /widths/);
+  assert.deepEqual(parseArgs(['--a', 'https://live.example', '--b', 'http://b.example', '--widths', '1440,']).widths, [1440]);
+});
+
+// ---- T10 harness guards ----
+import { sameSite, outDirFor } from '../scripts/lib/compare/args.mjs';
+import { isBenignFailure } from '../scripts/lib/compare/pagechecks.mjs';
+import { resolveFfmpeg } from '../scripts/lib/compare/ffmpeg.mjs';
+const AB = ['--a', 'https://live.example', '--b', 'http://localhost:4173'];
+
+test('parseArgs: --a is required (no default that could be the mirror itself)', () => {
+  assert.throws(() => parseArgs(['--b', 'http://localhost:4173']), /--a/);
+});
+
+test('parseArgs rejects --a and --b with the same origin', () => {
+  assert.throws(() => parseArgs(['--a', 'https://x.example', '--b', 'https://x.example']), /same/i);
+  assert.throws(() => parseArgs(['--a', 'https://x.example/', '--b', 'https://x.example/foo']), /same/i);
+  assert.throws(() => parseArgs(['--a', 'http://localhost:4173', '--b', 'http://localhost:4173']), /same/i);
+  // different port is a different origin
+  assert.equal(parseArgs(['--a', 'http://localhost:4000', '--b', 'http://localhost:4173']).b, 'http://localhost:4173');
+});
+
+test('parseArgs rejects the www/apex pair in either order', () => {
+  assert.throws(() => parseArgs(['--a', 'https://www.apurvray.com', '--b', 'https://apurvray.com']), /same/i);
+  assert.throws(() => parseArgs(['--a', 'https://apurvray.com', '--b', 'https://www.apurvray.com']), /same/i);
+  assert.equal(sameSite('https://www.apurvray.com', 'http://localhost:4173'), false);
+  assert.equal(sameSite('https://www.a.example', 'https://www.b.example'), false);
+});
+
+test('parseArgs rejects non-URL --a / --b', () => {
+  assert.throws(() => parseArgs(['--a', 'nope', '--b', 'http://localhost:4173']), /--a/);
+  assert.throws(() => parseArgs(['--a', 'https://live.example', '--b', 'nope']), /--b/);
+});
+
+test('parseArgs: --dpr defaults to 1, accepts positive numbers, rejects the rest', () => {
+  assert.equal(parseArgs(AB).dpr, 1);
+  assert.equal(parseArgs([...AB, '--dpr', '2']).dpr, 2);
+  assert.equal(parseArgs([...AB, '--dpr', '1.5']).dpr, 1.5);
+  for (const bad of ['0', '-1', 'abc', 'Infinity', '']) {
+    assert.throws(() => parseArgs([...AB, '--dpr', bad]), /--dpr/, bad);
+  }
+});
+
+test('outDirFor puts the DPR in the output path', () => {
+  assert.notEqual(outDirFor({ out: 'o', dpr: 1 }), outDirFor({ out: 'o', dpr: 2 }));
+  assert.match(outDirFor({ out: 'o', dpr: 2 }), /dpr2/);
+  assert.ok(outDirFor({ out: 'o', dpr: 2 }).startsWith('o'));
+});
+
+test('parseArgs: --max-noise-frames is a fraction in [0,1]', () => {
+  assert.equal(parseArgs([...AB, '--max-noise-frames', '0.5']).maxNoiseFrames, 0.5);
+  assert.equal(parseArgs([...AB, '--max-noise-frames', '0']).maxNoiseFrames, 0);
+  for (const bad of ['-0.1', '1.1', 'x', '']) {
+    assert.throws(() => parseArgs([...AB, '--max-noise-frames', bad]), /--max-noise-frames/, bad);
+  }
+});
+
+// scrollHeight hydration check
+const hh = (o = {}) => ({ ...okH, scrollHeight: 5000, failedResources: [], ...o });
+const hp = (o = {}) => [{ key: '/@1440', a: hh(), b: hh(), a2: hh(), ...o }];
+
+test('finalize: B shorter than A (truncated mirror) fails with reason baseline unstable', () => {
+  const v = finalize([page()], hp({ b: hh({ scrollHeight: 4000 }) }), args0);
+  assert.equal(v.failed, true);
+  const f = v.report.hydration['/@1440'].failures.find((x) => x.check === 'scrollHeight');
+  assert.deepEqual([f.a, f.b, f.reason], [5000, 4000, 'baseline unstable']);
+});
+
+test('finalize: B taller than A also fails', () => {
+  assert.equal(finalize([page()], hp({ b: hh({ scrollHeight: 6000 }) }), args0).failed, true);
+});
+
+test('finalize: A-prime height differing from A fails with reason baseline unstable', () => {
+  const v = finalize([page()], hp({ a2: hh({ scrollHeight: 4999 }) }), args0);
+  assert.equal(v.failed, true);
+  const f = v.report.hydration['/@1440'].baselineFailures.find((x) => x.check === 'baseline-scrollHeight');
+  assert.equal(f.reason, 'baseline unstable');
+});
+
+test('finalize: equal heights pass; no baseline means no A-prime height check', () => {
+  assert.equal(finalize([page()], hp(), args0).failed, false);
+  assert.equal(finalize([page()], hp({ a2: null }), args0).failed, false);
+});
+
+// failed sub-resource check
+test('isBenignFailure: aborted requests are ignored, hard failures are not', () => {
+  assert.equal(isBenignFailure({ kind: 'requestfailed', resourceType: 'media', error: 'net::ERR_ABORTED' }), true);
+  assert.equal(isBenignFailure({ kind: 'requestfailed', resourceType: 'image', error: 'net::ERR_ABORTED' }), true);
+  assert.equal(isBenignFailure({ kind: 'requestfailed', resourceType: 'image', error: 'net::ERR_CONNECTION_REFUSED' }), false);
+  assert.equal(isBenignFailure({ kind: 'requestfailed', resourceType: 'media', error: 'net::ERR_FAILED' }), false);
+  assert.equal(isBenignFailure({ kind: 'http', resourceType: 'image', status: 404 }), false);
+  assert.equal(isBenignFailure({ kind: 'http', resourceType: 'script', status: 500 }), false);
+  // an HTTP error status on the page document itself is legitimate (the /404 page)
+  assert.equal(isBenignFailure({ kind: 'http', resourceType: 'document', status: 404 }), true);
+});
+
+test('finalize: a failed sub-resource on B fails the run and is reported', () => {
+  const bad = { kind: 'http', status: 404, url: 'http://localhost:4173/x.png', resourceType: 'image' };
+  const v = finalize([page()], hp({ b: hh({ failedResources: [bad] }) }), args0);
+  assert.equal(v.failed, true);
+  assert.deepEqual(v.report.hydration['/@1440'].failures.map((f) => f.check), ['failedResources']);
+});
+
+test('finalize: failed sub-resources on A do not fail the run; benign ones on B do not either', () => {
+  const bad = { kind: 'http', status: 404, url: 'https://live.example/x.png', resourceType: 'image' };
+  assert.equal(finalize([page()], hp({ a: hh({ failedResources: [bad] }) }), args0).failed, false);
+  const abort = { kind: 'requestfailed', resourceType: 'media', error: 'net::ERR_ABORTED', url: 'u' };
+  assert.equal(finalize([page()], hp({ b: hh({ failedResources: [abort] }) }), args0).failed, false);
+});
+
+// noise cap
+const excusedFrame = (() => {
+  const noise = mk(rect(50, 40, 10, 10));
+  return { ratioAB: 50 / (W * H), ratioAA: noise.count / (W * H), maskAB: mk(rect(52, 42, 5, 10)), maskAA: noise };
+})();
+
+test('finalize: too many frames passing only thanks to the noise baseline fails with "too noisy to trust"', () => {
+  const frames = [excusedFrame, excusedFrame, cleanFrame, cleanFrame]; // 50% excused
+  const a = { ...args0, maxRatio: 0.0001 };
+  const v = finalize([page(frames)], hp(), { ...a, maxNoiseFrames: 0.25 });
+  assert.equal(v.failed, true);
+  assert.equal(v.report.pages[0].failReason, 'too noisy to trust');
+  assert.deepEqual(v.report.pages[0].excusedFrames, [0, 1]);
+  assert.equal(finalize([page(frames)], hp(), { ...a, maxNoiseFrames: 0.5 }).failed, false);
+});
+
+test('finalize: noise that never excused a frame is not counted toward the cap', () => {
+  // ratioAA > 0 on every frame but A vs B is already under maxRatio: nothing was excused
+  const quiet = { ratioAB: 0, ratioAA: 0.0004, maskAB: null, maskAA: null };
+  const v = finalize([page([quiet, quiet, quiet])], hp(), { ...args0, maxNoiseFrames: 0 });
+  assert.equal(v.failed, false);
+  assert.deepEqual(v.report.pages[0].excusedFrames, []);
+});
+
+test('finalize: noise cap defaults to 0.25 when args omit it', () => {
+  const frames = [excusedFrame, cleanFrame, cleanFrame]; // 33%
+  assert.equal(finalize([page(frames)], hp(), { ...args0, maxRatio: 0.0001 }).failed, true);
+});
+
+test('finalize: report records the dpr', () => {
+  assert.equal(finalize([page()], hp(), { ...args0, dpr: 2 }).report.dpr, 2);
+});
+
+// ffmpeg resolution
+test('resolveFfmpeg: FFMPEG env wins, then PATH, else null', () => {
+  const exists = (set) => (p) => set.includes(p);
+  assert.equal(resolveFfmpeg({ env: { FFMPEG: '/x/ffmpeg' }, exists: exists(['/x/ffmpeg', '/bin/ffmpeg']) }), '/x/ffmpeg');
+  assert.equal(resolveFfmpeg({ env: { PATH: '/a:/bin' }, exists: exists(['/bin/ffmpeg']) }), '/bin/ffmpeg');
+  assert.equal(resolveFfmpeg({ env: { PATH: '/a:/bin' }, exists: exists([]) }), null);
+  // a FFMPEG that does not exist is an error (null), not a silent fallback to PATH
+  assert.equal(resolveFfmpeg({ env: { FFMPEG: '/nope', PATH: '/bin' }, exists: exists(['/bin/ffmpeg']) }), null);
 });

@@ -49,5 +49,7 @@ export function decideFrame({ maskAB, ratioAB, maskAA, ratioAA, maxRatio, radius
   const overNoise = ratioAB > 2 * ratioAA;
   // A missing mask cannot excuse anything: treat it as "outside the noise region".
   const outsideNoise = !maskAA || !maskAB || !contained(maskAB, dilateMask(maskAA, radius));
-  return { fail: overNoise || outsideNoise, noise };
+  const fail = overNoise || outsideNoise;
+  // excused: over maxRatio and passed only because of the A vs A' noise baseline.
+  return { fail, noise, ...(fail ? {} : { excused: true }) };
 }

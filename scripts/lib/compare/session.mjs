@@ -5,9 +5,9 @@ import { isForbidden, pickIconCount, canvasHasContent } from './pagechecks.mjs';
 export const START = new Date('2026-01-01T00:00:00Z');
 
 // One browser side (A or B): context + page with frozen clock and seeded PRNG.
-export async function openSide(browser, { width, height, video, injectCss, videoDir }) {
+export async function openSide(browser, { width, height, video, injectCss, videoDir, dpr = 1 }) {
   const context = await browser.newContext({
-    viewport: { width, height }, deviceScaleFactor: 1,
+    viewport: { width, height }, deviceScaleFactor: dpr,
     ...(video ? { recordVideo: { dir: videoDir, size: { width, height } } } : {}),
   });
   await context.addInitScript(prngInitScript(1));
@@ -23,9 +23,15 @@ export async function openSide(browser, { width, height, video, injectCss, video
     });
   }
   const page = await context.newPage();
-  const side = { context, page, pageErrors: 0, forbidden: [] };
+  const side = { context, page, pageErrors: 0, forbidden: [], failedResources: [], scrollHeight: null };
   page.on('pageerror', () => { side.pageErrors++; });
   page.on('request', (r) => { if (isForbidden(r.url())) side.forbidden.push(r.url()); });
+  // Raw failed sub-resources; report.mjs drops the benign ones (see isBenignFailure).
+  const record = (f) => side.failedResources.push(f);
+  page.on('response', (r) => {
+    if (r.status() >= 400) record({ kind: 'http', status: r.status(), url: r.url(), resourceType: r.request().resourceType() });
+  });
+  page.on('requestfailed', (r) => record({ kind: 'requestfailed', url: r.url(), resourceType: r.resourceType(), error: r.failure()?.errorText ?? '' }));
   // Frozen clock: installed before navigation and paused, so only our runFor() moves time.
   await page.clock.install({ time: START });
   // Framer calls setInterval(fn, undefined). Browsers clamp that to >= 1ms; Playwright's fake clock
@@ -58,6 +64,8 @@ export async function settle(page) {
 export async function load(side, url) {
   await side.page.goto(url, { waitUntil: 'load' });
   await settle(side.page);
+  // Recorded after settle, before any scrolling: the timeline scrolls to min(A, B) and must not hide a height gap.
+  side.scrollHeight = await side.page.evaluate(() => document.documentElement.scrollHeight);
 }
 
 export async function hydration(side) {
@@ -80,5 +88,7 @@ export async function hydration(side) {
     canvases: raw.canvases.filter(canvasHasContent).length,
     pageErrors: side.pageErrors,
     forbidden: side.forbidden.slice(),
+    scrollHeight: side.scrollHeight,
+    failedResources: side.failedResources.slice(),
   };
 }
